@@ -17,7 +17,7 @@ operations with the `ztask` CLI in a shell (shown in parentheses).
 ## The loop
 
 1. **Orient**: `now_tasks` (`ztask now`), and `search_tasks` / `list_tasks` to find
-   an existing task before creating a new one.
+   an existing task before creating a new one. Resuming one? `resume_task` first (see Handoffs).
 2. **Plan**: for each piece of work you intend to do, `create_task` with `status: planned`
    (`ztask create "<title>" -s planned -d "<why/what>"`). Keep titles short and concrete.
 3. **Work**: when you start something, `update_task` with `status: in_progress`
@@ -35,6 +35,24 @@ operations with the `ztask` CLI in a shell (shown in parentheses).
    are only logged. Add `notify: true` to an `update_task` note (`ztask note --notify`)
    only when the user must act or decide something now; make that note short and
    self-contained, since it is all they will read on their phone.
+
+## Handoffs (checkpoints)
+
+A checkpoint tells the next agent, or your own next session, where a task stands and exactly
+how to take off from there. ztask adds the git branch, commit and uncommitted files itself.
+
+- **Before you stop with work unfinished** (end of session, context running low, handing over
+  to another agent): `checkpoint_task` with `summary` (what is done, what is half done,
+  decisions made) and `next` (concrete next steps, commands to run, open questions), plus
+  `files` to read first if the uncommitted files are not the right list
+  (`ztask checkpoint "<summary>" --next "<steps>" [--files a,b]`).
+  Write it for a reader who has none of your context.
+- **When you pick up existing work**: `resume_task` (`ztask resume <id>`) before anything else.
+  It prints the latest checkpoint, compares its git state with the working copy now, and lists
+  what was logged since. Then set the task `in_progress` and carry on from `next`.
+- If a session ends with tasks still open, ztask writes an automatic checkpoint from your last
+  note and plan and pushes an `unfinished` notification to the user. A checkpoint you write
+  yourself is always better than the automatic one.
 
 ## Monday (read-only)
 
@@ -56,4 +74,4 @@ operations with the `ztask` CLI in a shell (shown in parentheses).
 - Monday access is configured per account / team / profile with the CLI
   (`ztask account|team|profile ...`, `ztask config`). Do not edit `.ztask/config.json` by hand,
   and only change the configuration when the user asks.
-- `get_task` shows a task's full log and Monday updates; read it before resuming old work.
+- `get_task` shows a task's full log, checkpoints and Monday updates.

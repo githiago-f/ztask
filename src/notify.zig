@@ -7,7 +7,7 @@
 //!     "team":  { "type": "slack",    "webhook_env": "ZTASK_SLACK_WEBHOOK" }
 //!   }
 //!
-//! Optional on every entry: "events": ["started","done","blocked","cancelled","attention"]
+//! Optional on every entry: "events": ["started","done","blocked","cancelled","attention","unfinished"]
 //! (default: all but cancelled) and "enabled": false.
 //! Secrets (bot tokens, webhook URLs, ntfy access tokens) are never stored in
 //! the config, only the name of the environment variable that holds them;
@@ -17,6 +17,8 @@
 //! Minor (logged only): notes, plans, title/description/priority/tag edits,
 //! unless the agent asks for it (`notify=true`): the `attention` event, meant
 //! for "the user has to do or decide something".
+//! `unfinished`: work was left open: an agent session ended with tasks still
+//! in progress, or `ztask remind` found stale in-progress/blocked tasks.
 //!
 //! Every adapter only turns a `Message` into an HTTP `Request`; one shared
 //! sender delivers them concurrently with a timeout. A failing notifier never
@@ -38,8 +40,10 @@ pub const Event = enum {
     cancelled,
     /// the agent needs the user to do or decide something
     attention,
+    /// a session ended (or `ztask remind` ran) with work still open
+    unfinished,
 
-    pub const default_set = [_]Event{ .started, .done, .blocked, .attention };
+    pub const default_set = [_]Event{ .started, .done, .blocked, .attention, .unfinished };
 
     /// The event a status change raises, or null when it is minor.
     pub fn fromStatus(new: Status) ?Event {
@@ -59,6 +63,7 @@ pub const Event = enum {
             .blocked => "BLOCKED",
             .cancelled => "cancelled",
             .attention => "needs you",
+            .unfinished => "unfinished",
         };
     }
 
@@ -69,6 +74,7 @@ pub const Event = enum {
             .blocked => "\u{26D4}",
             .cancelled => "\u{2716}\u{FE0F}",
             .attention => "\u{1F440}",
+            .unfinished => "\u{23F8}\u{FE0F}",
         };
     }
 
@@ -80,13 +86,14 @@ pub const Event = enum {
             .blocked => "no_entry",
             .cancelled => "heavy_multiplication_x",
             .attention => "eyes",
+            .unfinished => "pause_button",
         };
     }
 
     /// 1..5, 3 = default.
     fn urgency(e: Event) u8 {
         return switch (e) {
-            .blocked, .attention => 4,
+            .blocked, .attention, .unfinished => 4,
             .cancelled => 2,
             else => 3,
         };

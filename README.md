@@ -21,6 +21,7 @@ repository** and commits after every change, e.g. `[notes-mcp] T-3 status: todo 
   state.json         current task per project, last scrape
   tasks/T-1.json     one file per task: fields, project, read-only "monday" section
   log.jsonl          append-only log: create/status/note/plan/scrape… with who did it
+  checkpoints/       handoffs: CP-1.json, … (see Handoffs below)
   scripts/           Playwright scraper
   snapshots/         raw scraper output        (git-ignored)
   browser-profile/   scraper's browser logins (git-ignored)
@@ -139,10 +140,51 @@ ztask notify set phone --enabled false
 ztask notify rm team
 ```
 
-`--events` picks from `started,done,blocked,cancelled,attention` (default: all but
-`cancelled`). Step-by-step Slack setup: [integrations/slack/README.md](integrations/slack/README.md).
+`--events` picks from `started,done,blocked,cancelled,attention,unfinished` (default: all but
+`cancelled`). A notifier created with an explicit `--events` list from before `unfinished`
+existed does not get it until you add it. Step-by-step Slack setup: [integrations/slack/README.md](integrations/slack/README.md).
 Notifiers are sent to in parallel and time out after 8 s. A failure prints a
 warning and never fails the task update.
+
+### Unfinished work
+
+ztask tells you when work is left open, two ways:
+
+- **When an agent session ends.** When the MCP client disconnects, ztask looks at the tasks that
+  session touched. If any is still `in_progress`, `planned` or `blocked`, it writes an automatic
+  checkpoint for the in-progress ones (when there was progress since the last checkpoint) and
+  pushes one `unfinished` message listing them, with each task's next step and the command to
+  resume it. Turn it down with `ztask config set session_end checkpoint` (checkpoint, no push)
+  or `ztask config set session_end off`.
+- **On a schedule, or from an agent hook.** `ztask remind` pushes the open `in_progress` and
+  `blocked` tasks of the project (`-A` for every project). `--stale 2h` skips tasks with activity
+  in the last two hours, `--dry-run` only prints, and `--no-checkpoint` skips the automatic
+  checkpoints. Each task is reminded once until it changes again (`--force` overrides), so
+  running it often is safe:
+
+  ```sh
+  # crontab -e: every hour on weekdays, everything open and quiet for 2 hours
+  0 9-19 * * 1-5  ZTASK_TELEGRAM_TOKEN=... ztask -A remind --stale 2h
+  ```
+
+## Handoffs (checkpoints)
+
+A checkpoint is a handoff note for the next agent, or for your own next session: where a task
+stands, how to take off from there, which files to read first, and the git branch, commit and
+uncommitted files at that moment (captured automatically from the folder you work in).
+
+```sh
+ztask checkpoint "parser done; error recovery half written in src/parse.zig" \
+  --next "finish recover(); run zig build test; then wire it into main" --files src/parse.zig
+ztask resume T-3        # latest checkpoint, git state compared to now, what was logged since
+ztask checkpoints [T-3] # list them
+```
+
+`summary` and `next` default to the task's last note and plan. Agents use `checkpoint_task`
+before they stop and `resume_task` when they pick work up, so Claude Code can hand a task to
+Codex or Gemini and the other way round. `ztask now` and `ztask show` show each task's latest
+checkpoint. Checkpoints live in `checkpoints/CP-<n>.json` in the store and are committed like
+everything else.
 
 ## Commands and MCP tools
 
@@ -158,6 +200,10 @@ warning and never fails the task update.
 | `scrape_remote` | `scrape [<task>] [--import]`         | read-only refresh of linked Monday items |
 | `draft_update`  | `draft-update <task>`                | text for your next Monday update |
 | `task_history`  | `history [<task>] [-n N]`            | log |
+| `checkpoint_task` | `checkpoint [-t <task>] [<summary>] [--next ..] [--files a,b]` | record a handoff |
+| `resume_task`   | `resume [<task>]`                    | read the latest handoff and what happened since |
+| `list_checkpoints` | `checkpoints [<task>]`            | list handoffs |
+| -               | `remind [--stale 2h] [--force] [--dry-run] [--no-checkpoint]` | push open work to your notifiers |
 | `init_tasks`    | `init`                               | create `.ztask/` |
 
 Statuses: `todo`, `planned`, `in_progress` (sets the current task), `blocked`, `done`, `cancelled`.

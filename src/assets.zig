@@ -25,6 +25,7 @@ pub const ztask_readme =
     \\- `state.json`   current task and last sync time
     \\- `tasks/*.json` one file per task (optionally linked to a Monday item)
     \\- `log.jsonl`    append-only progress log (one JSON event per line)
+    \\- `checkpoints/` handoffs between agents (`ztask checkpoint`, `ztask resume`)
     \\- `scripts/`     Playwright scraper used by `ztask scrape` (read-only)
     \\
     \\Commit this folder to keep your progress history in git.

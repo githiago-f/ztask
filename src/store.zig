@@ -5,6 +5,7 @@
 //!   .ztask/state.json         current task per project + last scrape time
 //!   .ztask/tasks/<id>.json    one file per task (optionally linked to a Monday item)
 //!   .ztask/log.jsonl          append-only progress log (one JSON event per line)
+//!   .ztask/checkpoints/<id>.json  handoffs: where a task stands and how to take off from there
 //!   .ztask/scripts/           Playwright scraper (TypeScript, read-only)
 //!   .ztask/snapshots/         raw scraper output (git-ignored)
 const std = @import("std");
@@ -66,10 +67,40 @@ pub const State = struct {
     /// project -> id of its current (in_progress) task
     current: std.json.ArrayHashMap([]const u8) = .{},
     last_scrape: []const u8 = "",
+    /// task id -> when the user was last told it is unfinished (`ztask remind`)
+    reminded: std.json.ArrayHashMap([]const u8) = .{},
 
     pub fn currentOf(st: State, project: []const u8) []const u8 {
         return st.current.map.get(project) orelse "";
     }
+};
+
+/// The working copy a checkpoint was taken in.
+pub const Git = struct {
+    /// folder the agent worked in (the project directory)
+    dir: []const u8 = "",
+    branch: []const u8 = "",
+    commit: []const u8 = "",
+    /// `git status --porcelain` lines at checkpoint time (uncommitted work)
+    dirty: []const []const u8 = &.{},
+};
+
+/// A handoff: where a task stands and how the next agent takes off from here.
+pub const Checkpoint = struct {
+    id: []const u8,
+    task: []const u8,
+    project: []const u8 = "",
+    created: []const u8 = "",
+    by: []const u8 = "",
+    /// what is done and where things stand
+    summary: []const u8 = "",
+    /// how to take off from here: next steps, commands to run, open questions
+    next: []const u8 = "",
+    /// files the next agent should read first
+    files: []const []const u8 = &.{},
+    git: Git = .{},
+    /// written by ztask itself (session ended with the task still open)
+    auto: bool = false,
 };
 
 /// Scraper output (see scraper/monday-scrape.ts).
@@ -218,6 +249,40 @@ pub const Store = struct {
         return list.items;
     }
 
+    pub fn saveCheckpoint(s: Store, c: Checkpoint) !void {
+        try s.dir.createDirPath(s.io, "checkpoints");
+        try s.writeJson(try std.fmt.allocPrint(s.arena, "checkpoints/{s}.json", .{try safeId(s.arena, c.id)}), c);
+    }
+
+    /// All checkpoints, oldest first.
+    pub fn loadCheckpoints(s: Store) ![]Checkpoint {
+        var list: std.ArrayList(Checkpoint) = .empty;
+        var cp_dir = s.dir.openDir(s.io, "checkpoints", .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return &.{},
+            else => return err,
+        };
+        defer cp_dir.close(s.io);
+        var it = cp_dir.iterate();
+        while (try it.next(s.io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const bytes = try cp_dir.readFileAlloc(s.io, entry.name, s.arena, max_file);
+            const c = std.json.parseFromSliceLeaky(Checkpoint, s.arena, bytes, parse_opts) catch |err| {
+                std.log.warn("skipping unreadable checkpoint checkpoints/{s}: {t}", .{ entry.name, err });
+                continue;
+            };
+            try list.append(s.arena, c);
+        }
+        std.mem.sort(Checkpoint, list.items, {}, struct {
+            fn lt(_: void, a: Checkpoint, b: Checkpoint) bool {
+                const an = idNumber(a.id);
+                const bn = idNumber(b.id);
+                if (an != bn) return an < bn;
+                return std.mem.lessThan(u8, a.id, b.id);
+            }
+        }.lt);
+        return list.items;
+    }
+
     pub fn loadSnapshot(s: Store, file_path: []const u8) !Snapshot {
         const bytes = try Io.Dir.cwd().readFileAlloc(s.io, file_path, s.arena, max_file);
         return std.json.parseFromSliceLeaky(Snapshot, s.arena, bytes, parse_opts);
@@ -238,6 +303,13 @@ pub fn nextId(gpa: Allocator, tasks: []const Task) ![]u8 {
     var max: u64 = 0;
     for (tasks) |t| max = @max(max, idNumber(t.id));
     return std.fmt.allocPrint(gpa, "T-{d}", .{max + 1});
+}
+
+/// Checkpoint ids ("CP-1", ...), also derived from existing files.
+pub fn nextCheckpointId(gpa: Allocator, cps: []const Checkpoint) ![]u8 {
+    var max: u64 = 0;
+    for (cps) |c| max = @max(max, idNumber(c.id));
+    return std.fmt.allocPrint(gpa, "CP-{d}", .{max + 1});
 }
 
 /// Restrict ids to filename-safe characters.
@@ -263,6 +335,33 @@ pub fn formatIso(gpa: Allocator, secs: u64) ![]u8 {
         yd.year,                  md.month.numeric(),         @as(u32, md.day_index) + 1,
         ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
     });
+}
+
+/// Seconds since the epoch of a "YYYY-MM-DDTHH:MM:SS..." UTC timestamp (null if malformed).
+pub fn parseIso(s: []const u8) ?u64 {
+    if (s.len < 19 or s[4] != '-' or s[7] != '-' or s[10] != 'T' or s[13] != ':' or s[16] != ':') return null;
+    const num = struct {
+        fn f(x: []const u8) ?i64 {
+            return std.fmt.parseInt(i64, x, 10) catch null;
+        }
+    }.f;
+    var y = num(s[0..4]) orelse return null;
+    const m = num(s[5..7]) orelse return null;
+    const d = num(s[8..10]) orelse return null;
+    const hh = num(s[11..13]) orelse return null;
+    const mm = num(s[14..16]) orelse return null;
+    const ss = num(s[17..19]) orelse return null;
+    if (m < 1 or m > 12 or d < 1 or d > 31) return null;
+    // days from civil (Howard Hinnant)
+    if (m <= 2) y -= 1;
+    const era = @divFloor(y, 400);
+    const yoe = y - era * 400;
+    const mp = @mod(m + 9, 12);
+    const doy = @divFloor(153 * mp + 2, 5) + d - 1;
+    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    const days = era * 146097 + doe - 719468;
+    const secs = days * 86400 + hh * 3600 + mm * 60 + ss;
+    return if (secs < 0) null else @intCast(secs);
 }
 
 /// The global store: ZTASK_HOME, else ~/.ztask (%USERPROFILE%\\.ztask on Windows).
@@ -300,6 +399,14 @@ test "formatIso" {
     const s = try formatIso(std.testing.allocator, 1_764_270_000);
     defer std.testing.allocator.free(s);
     try std.testing.expectEqualStrings("2025-11-27T19:00:00Z", s);
+}
+
+test "parseIso round-trips formatIso" {
+    const s = try formatIso(std.testing.allocator, 1_764_270_000);
+    defer std.testing.allocator.free(s);
+    try std.testing.expectEqual(@as(?u64, 1_764_270_000), parseIso(s));
+    try std.testing.expectEqual(@as(?u64, 951_782_400), parseIso("2000-02-29T00:00:00Z"));
+    try std.testing.expect(parseIso("yesterday") == null);
 }
 
 test "safeId" {

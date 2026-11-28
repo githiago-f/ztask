@@ -36,6 +36,10 @@ pub const App = struct {
     changes: std.ArrayList([]const u8) = .empty,
     /// Process environment, for notifier secrets (`*_env` config fields).
     env: ?notify.Env = null,
+    /// Folder the caller works in (git branch/commit for checkpoints); "" = unknown.
+    dir: []const u8 = "",
+    /// Tasks this command logged something for (the MCP server tracks them per session).
+    touched: std.ArrayList([]const u8) = .empty,
 
     /// `profile` overrides the config's active_profile ("" = use it).
     /// The store at `root` is created (and git-initialised) when missing.
@@ -57,6 +61,7 @@ pub const App = struct {
 
     fn log(app: *App, task: []const u8, kind: []const u8, msg: []const u8) !void {
         try app.st.log(task, kind, msg, app.by);
+        if (task.len > 0) try app.touched.append(app.arena, task);
         try app.changes.append(app.arena, try std.fmt.allocPrint(app.arena, "{s}{s}{s}: {s}", .{ task, if (task.len > 0) " " else "", kind, msg }));
     }
 
@@ -545,7 +550,7 @@ pub fn notifierSet(app: *App, w: *Io.Writer, name: []const u8, o: NotifierOption
         var arr = std.json.Array.init(app.arena);
         for (evs) |ev| {
             if (std.meta.stringToEnum(notify.Event, ev) == null)
-                return fail(w, "unknown event \"{s}\" (started|done|blocked|cancelled|attention)", .{ev});
+                return fail(w, "unknown event \"{s}\" (started|done|blocked|cancelled|attention|unfinished)", .{ev});
             try arr.append(.{ .string = ev });
         }
         try e.object.put(app.arena, "events", .{ .array = arr });
@@ -757,6 +762,12 @@ pub fn show(app: *App, w: *Io.Writer, query: []const u8) Error!void {
             }
         }
     }
+    var cps_n: usize = 0;
+    for (try app.st.loadCheckpoints()) |c| if (std.mem.eql(u8, c.task, t.id)) {
+        if (cps_n == 0) try w.writeAll("\nCheckpoints (resume_task / `ztask resume` prints the latest handoff):\n");
+        cps_n += 1;
+        try w.print("  {s}  {s}  {s}{s}\n", .{ c.id, c.created, firstLine(c.summary), if (c.auto) "  (auto)" else "" });
+    };
     try w.writeAll("\nLog:\n");
     try history(app, w, t.id, 50);
 }
@@ -772,6 +783,7 @@ pub fn now(app: *App, w: *Io.Writer) Error!void {
         .{ .blocked, "Blocked" },
     };
     const st = try app.st.loadState();
+    const cps = try app.st.loadCheckpoints();
     try w.print("Project: {s}\n\n", .{if (app.all_projects) "(all projects)" else app.project});
     for (sections) |sec| {
         try w.print("{s}:\n", .{sec[1]});
@@ -782,6 +794,7 @@ pub fn now(app: *App, w: *Io.Writer) Error!void {
             try writeTaskLine(app, w, t, st);
             if (lastEvent(events, t.id, &.{"plan"})) |e| try w.print("      plan: {s}\n", .{e.msg});
             if (lastEvent(events, t.id, &.{"note"})) |e| try w.print("      last: {s} ({s})\n", .{ e.msg, e.ts });
+            if (latestCheckpoint(cps, t.id)) |c| try w.print("      handoff: {s} ({s}), next: {s}\n", .{ c.id, c.created, firstLine(c.next) });
         }
         if (n == 0) try w.writeAll("  (none)\n");
         try w.writeByte('\n');
@@ -820,6 +833,347 @@ pub fn history(app: *App, w: *Io.Writer, task_id: []const u8, limit: usize) Erro
         if (e.by.len > 0) try w.print("  ({s})", .{e.by});
         try w.writeByte('\n');
     }
+}
+
+// ------------------------------------------------------------------ checkpoints / handoffs
+
+fn firstLine(s: []const u8) []const u8 {
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    const end = std.mem.findScalar(u8, t, '\n') orelse t.len;
+    return std.mem.trimEnd(u8, t[0..@min(end, 120)], " \r");
+}
+
+fn latestCheckpoint(cps: []const store.Checkpoint, task_id: []const u8) ?store.Checkpoint {
+    var i = cps.len;
+    while (i > 0) {
+        i -= 1;
+        if (std.mem.eql(u8, cps[i].task, task_id)) return cps[i];
+    }
+    return null;
+}
+
+/// Run git in `dir` and return its trimmed stdout ("" when git fails or is missing).
+fn gitOut(app: *App, dir: []const u8, args: []const []const u8) []const u8 {
+    var argv: [8][]const u8 = undefined;
+    argv[0] = "git";
+    @memcpy(argv[1 .. args.len + 1], args);
+    const r = std.process.run(app.arena, app.io, .{
+        .argv = argv[0 .. args.len + 1],
+        .cwd = .{ .path = dir },
+        .stdout_limit = .limited(1 << 20),
+        .stderr_limit = .limited(1 << 16),
+    }) catch return "";
+    if (!r.term.success()) return "";
+    return std.mem.trimEnd(u8, r.stdout, " \r\n");
+}
+
+/// Branch, commit and uncommitted files of the caller's working copy (empty outside git).
+fn gitInfo(app: *App) !store.Git {
+    if (app.dir.len == 0) return .{};
+    const top = gitOut(app, app.dir, &.{ "rev-parse", "--show-toplevel" });
+    if (top.len == 0) return .{ .dir = app.dir };
+    var dirty: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, gitOut(app, app.dir, &.{ "status", "--porcelain" }), '\n');
+    while (lines.next()) |l| if (std.mem.trim(u8, l, " ").len > 0) {
+        if (dirty.items.len == 50) break;
+        try dirty.append(app.arena, l);
+    };
+    return .{
+        .dir = top,
+        .branch = gitOut(app, app.dir, &.{ "rev-parse", "--abbrev-ref", "HEAD" }),
+        .commit = gitOut(app, app.dir, &.{ "rev-parse", "--short", "HEAD" }),
+        .dirty = dirty.items,
+    };
+}
+
+pub const CheckpointOptions = struct {
+    /// where things stand (default: the last note)
+    summary: []const u8 = "",
+    /// how to take off from here (default: the last plan)
+    next: []const u8 = "",
+    /// files to read first (default: the uncommitted files)
+    files: []const []const u8 = &.{},
+    auto: bool = false,
+    /// print the full handoff afterwards
+    quiet: bool = false,
+};
+
+/// Record a handoff for a task: summary, next steps, files and the git state.
+pub fn checkpoint(app: *App, w: *Io.Writer, query: []const u8, opts: CheckpointOptions) Error!void {
+    const t = try resolve(app, w, query);
+    const events = try app.st.loadEvents();
+    var summary = std.mem.trim(u8, opts.summary, " \t\r\n");
+    var next = std.mem.trim(u8, opts.next, " \t\r\n");
+    if (summary.len == 0) if (lastEvent(events, t.id, &.{"note"})) |e| {
+        summary = e.msg;
+    };
+    if (next.len == 0) if (lastEvent(events, t.id, &.{"plan"})) |e| {
+        next = e.msg;
+    };
+    if (summary.len == 0 and next.len == 0)
+        return fail(w, "a checkpoint needs a summary (where things stand) and/or next (how to take off from here)", .{});
+    const git = try gitInfo(app);
+    var files = opts.files;
+    if (files.len == 0 and git.dirty.len > 0) {
+        var paths: std.ArrayList([]const u8) = .empty;
+        // porcelain: "XY path" or "XY old -> new"
+        for (git.dirty) |l| if (l.len > 3) {
+            const p = l[3..];
+            try paths.append(app.arena, if (std.mem.find(u8, p, " -> ")) |i| p[i + 4 ..] else p);
+        };
+        files = paths.items;
+    }
+    const c: store.Checkpoint = .{
+        .id = try store.nextCheckpointId(app.arena, try app.st.loadCheckpoints()),
+        .task = t.id,
+        .project = t.project,
+        .created = try store.nowIso(app.io, app.arena),
+        .by = app.by,
+        .summary = summary,
+        .next = next,
+        .files = files,
+        .git = git,
+        .auto = opts.auto,
+    };
+    try app.st.saveCheckpoint(c);
+    try app.log(t.id, "checkpoint", try std.fmt.allocPrint(app.arena, "{s}{s}: {s}", .{ c.id, if (c.auto) " (auto)" else "", firstLine(if (summary.len > 0) summary else next) }));
+    try w.print("Checkpoint {s} saved for {s}. Another agent can take off with `resume_task {s}` (CLI: ztask resume {s}).\n", .{ c.id, t.id, t.id, t.id });
+    if (!opts.quiet) {
+        try w.writeByte('\n');
+        try writeCheckpoint(app, w, c, false);
+    }
+}
+
+fn writeCheckpoint(app: *App, w: *Io.Writer, c: store.Checkpoint, compare_git: bool) !void {
+    try w.print("Checkpoint {s}  {s}  by {s}{s}\n", .{ c.id, c.created, orDash(c.by), if (c.auto) "  (auto: written when the session ended)" else "" });
+    if (c.summary.len > 0) try w.print("\nWhere it stands:\n{s}\n", .{c.summary});
+    if (c.next.len > 0) try w.print("\nTake off from here:\n{s}\n", .{c.next});
+    if (c.files.len > 0) {
+        try w.writeAll("\nRead first:\n");
+        for (c.files) |f| try w.print("  {s}\n", .{f});
+    }
+    if (c.git.commit.len > 0) {
+        try w.print("\nGit: {s} @ {s} in {s}", .{ c.git.branch, c.git.commit, c.git.dir });
+        if (c.git.dirty.len > 0) try w.print(", {d} uncommitted file(s) at checkpoint time", .{c.git.dirty.len});
+        try w.writeByte('\n');
+        if (compare_git and app.dir.len > 0) {
+            const now_git = try gitInfo(app);
+            if (now_git.commit.len == 0) {
+                try w.print("  (you are not in that repository now: cd {s})\n", .{c.git.dir});
+            } else if (!std.mem.eql(u8, now_git.dir, c.git.dir)) {
+                try w.print("  (you are in {s}, the checkpoint was taken in {s})\n", .{ now_git.dir, c.git.dir });
+            } else if (!std.mem.eql(u8, now_git.branch, c.git.branch) or !std.mem.eql(u8, now_git.commit, c.git.commit)) {
+                try w.print("  now: {s} @ {s}: the working copy moved since; `git log {s}..HEAD` shows what changed\n", .{ now_git.branch, now_git.commit, c.git.commit });
+            } else {
+                try w.print("  now: same branch and commit, {d} uncommitted file(s)\n", .{now_git.dirty.len});
+            }
+        }
+    }
+}
+
+/// The handoff brief for the next agent: task, latest checkpoint, what happened since.
+pub fn resumeTask(app: *App, w: *Io.Writer, query: []const u8) Error!void {
+    const t = try resolve(app, w, query);
+    const events = try app.st.loadEvents();
+    const cps = try app.st.loadCheckpoints();
+    try w.print("Handoff for {s}  {s}\n  status: {t}   project: {s}", .{ t.id, t.title, t.status, orDash(t.project) });
+    if (t.priority.len > 0) try w.print("   priority: {s}", .{t.priority});
+    try w.writeByte('\n');
+    if (t.monday.url.len > 0) try w.print("  monday: {s}\n", .{t.monday.url});
+    if (t.description.len > 0) try w.print("\nDescription:\n{s}\n", .{t.description});
+
+    var since: []const u8 = "";
+    if (latestCheckpoint(cps, t.id)) |c| {
+        try w.writeByte('\n');
+        try writeCheckpoint(app, w, c, true);
+        since = c.created;
+        var older: usize = 0;
+        for (cps) |o| if (std.mem.eql(u8, o.task, t.id)) {
+            older += 1;
+        };
+        if (older > 1) try w.print("\n({d} earlier checkpoint(s); get_task lists them)\n", .{older - 1});
+    } else {
+        try w.writeAll("\nNo checkpoint yet; here is the latest logged progress.\n");
+        if (lastEvent(events, t.id, &.{"note"})) |e| try w.print("  last note: {s} ({s})\n", .{ e.msg, e.ts });
+        if (lastEvent(events, t.id, &.{"plan"})) |e| try w.print("  plan:      {s} ({s})\n", .{ e.msg, e.ts });
+    }
+
+    try w.writeAll(if (since.len > 0) "\nLogged since the checkpoint:\n" else "\nRecent log:\n");
+    var n: usize = 0;
+    // start after the checkpoint's own log line (the log is stably sorted by time,
+    // so this also drops events from the same second that came before it)
+    var start: usize = 0;
+    if (latestCheckpoint(cps, t.id)) |c| {
+        var i = events.len;
+        while (i > 0) {
+            i -= 1;
+            const e = events[i];
+            if (std.mem.eql(u8, e.task, t.id) and std.mem.eql(u8, e.kind, "checkpoint") and std.mem.startsWith(u8, e.msg, c.id)) {
+                start = i + 1;
+                break;
+            }
+        }
+    }
+    var tail: std.ArrayList(Event) = .empty;
+    for (events[start..]) |e| {
+        if (!std.mem.eql(u8, e.task, t.id)) continue;
+        if (since.len > 0 and std.mem.order(u8, e.ts, since) == .lt) continue;
+        if (std.mem.eql(u8, e.kind, "checkpoint") or std.mem.eql(u8, e.kind, "resume")) continue;
+        try tail.append(app.arena, e);
+    }
+    const from = if (tail.items.len > 15) tail.items.len - 15 else 0;
+    for (tail.items[from..]) |e| {
+        try w.print("  {s}  {s: <7}  {s}", .{ e.ts, e.kind, e.msg });
+        if (e.by.len > 0) try w.print("  ({s})", .{e.by});
+        try w.writeByte('\n');
+        n += 1;
+    }
+    if (n == 0) try w.writeAll("  (nothing)\n");
+    try w.print(
+        \\
+        \\To take over: set {s} to in_progress (update_task / `ztask start {s}`), keep logging notes and plans,
+        \\and checkpoint again (checkpoint_task / `ztask checkpoint`) before you stop.
+        \\
+    , .{ t.id, t.id });
+    try app.log(t.id, "resume", try std.fmt.allocPrint(app.arena, "handoff read{s}{s}", .{ if (since.len > 0) " from checkpoint at " else "", since }));
+}
+
+/// `ztask checkpoints [<task>]`
+pub fn listCheckpoints(app: *App, w: *Io.Writer, query: []const u8) Error!void {
+    const only: []const u8 = if (query.len > 0) (try resolve(app, w, query)).id else "";
+    var n: usize = 0;
+    for (try app.st.loadCheckpoints()) |c| {
+        if (only.len > 0 and !std.mem.eql(u8, c.task, only)) continue;
+        if (only.len == 0 and !app.all_projects and !std.mem.eql(u8, c.project, app.project)) continue;
+        try w.print("{s}  {s}  {s}  {s}{s}\n", .{ c.id, c.task, c.created, firstLine(if (c.summary.len > 0) c.summary else c.next), if (c.auto) "  (auto)" else "" });
+        if (c.next.len > 0 and c.summary.len > 0) try w.print("      next: {s}\n", .{firstLine(c.next)});
+        n += 1;
+    }
+    if (n == 0) try w.writeAll("No checkpoints yet (checkpoint_task / `ztask checkpoint` records one).\n");
+}
+
+// ------------------------------------------------------------------ unfinished work
+
+pub const RemindOptions = struct {
+    /// Only these tasks (the MCP session's); null = every open task in scope.
+    tasks: ?[]const []const u8 = null,
+    /// Skip tasks with activity in the last N minutes (0 = no minimum).
+    stale_minutes: u64 = 0,
+    /// Headline context, e.g. "session ended".
+    reason: []const u8 = "",
+    /// Write an auto checkpoint for in-progress tasks with progress since their last one.
+    auto_checkpoint: bool = false,
+    /// Do not push (checkpoints are still written when asked).
+    push: bool = true,
+    /// Remind again even when nothing happened since the last reminder.
+    force: bool = false,
+    dry_run: bool = false,
+};
+
+fn lastActivity(t: Task, events: []const Event) []const u8 {
+    var last = t.updated;
+    for (events) |e| if (std.mem.eql(u8, e.task, t.id) and std.mem.order(u8, e.ts, last) == .gt and
+        !std.mem.eql(u8, e.kind, "remind"))
+    {
+        last = e.ts;
+    };
+    return last;
+}
+
+/// Tell the user about work left open: in-progress and blocked tasks (plus planned
+/// ones when a session's tasks are given). Each task is reminded once until it moves again.
+pub fn remind(app: *App, w: *Io.Writer, opts: RemindOptions) Error!void {
+    const tasks = try app.st.loadTasks();
+    var events = try app.st.loadEvents();
+    var st = try app.st.loadState();
+    const now_s: u64 = @intCast(@max(0, Io.Clock.real.now(app.io).toSeconds()));
+    const ts_now = try store.formatIso(app.arena, now_s);
+
+    var open: std.ArrayList(Task) = .empty;
+    for (tasks) |t| {
+        if (opts.tasks) |ids| {
+            const listed = for (ids) |id| {
+                if (std.mem.eql(u8, id, t.id)) break true;
+            } else false;
+            if (!listed) continue;
+            if (!(t.status == .in_progress or t.status == .blocked or t.status == .planned)) continue;
+        } else {
+            if (!app.inScope(t)) continue;
+            if (!(t.status == .in_progress or t.status == .blocked)) continue;
+        }
+        const last = lastActivity(t, events);
+        if (opts.stale_minutes > 0) if (store.parseIso(last)) |secs| {
+            if (now_s -| secs < opts.stale_minutes * 60) continue;
+        };
+        if (!opts.force) if (st.reminded.map.get(t.id)) |r| {
+            if (std.mem.order(u8, r, last) != .lt) continue;
+        };
+        try open.append(app.arena, t);
+    }
+    if (open.items.len == 0) return w.writeAll("No unfinished work to report.\n");
+
+    if (opts.auto_checkpoint and !opts.dry_run) {
+        const cps = try app.st.loadCheckpoints();
+        for (open.items) |t| {
+            if (t.status != .in_progress) continue;
+            const last = lastActivity(t, events);
+            if (latestCheckpoint(cps, t.id)) |c| if (std.mem.order(u8, c.created, last) != .lt) continue;
+            var sink: Io.Writer.Allocating = .init(app.arena);
+            checkpoint(app, &sink.writer, t.id, .{ .auto = true, .quiet = true }) catch continue;
+            try w.print("Auto checkpoint for {s}.\n", .{t.id});
+        }
+        events = try app.st.loadEvents();
+    }
+
+    const cps = try app.st.loadCheckpoints();
+    var body: Io.Writer.Allocating = .init(app.arena);
+    const bw = &body.writer;
+    for (open.items[0..@min(open.items.len, 10)], 0..) |t, i| {
+        if (i > 0) try bw.writeByte('\n');
+        try bw.print("{s} [{t}] {s}", .{ t.id, t.status, t.title });
+        if (app.all_projects or opts.tasks != null) if (!std.mem.eql(u8, t.project, app.project)) try bw.print(" @{s}", .{t.project});
+        if (latestCheckpoint(cps, t.id)) |c| {
+            if (c.next.len > 0) try bw.print("\n  next: {s}", .{firstLine(c.next)});
+            try bw.print("\n  resume: ztask resume {s} ({s})", .{ t.id, c.id });
+        } else if (lastEvent(events, t.id, &.{"plan"})) |e| {
+            try bw.print("\n  next: {s}", .{firstLine(e.msg)});
+        } else if (t.status == .blocked) if (lastEvent(events, t.id, &.{"note"})) |e| {
+            try bw.print("\n  why: {s}", .{firstLine(e.msg)});
+        };
+    }
+    if (open.items.len > 10) try bw.print("\n... and {d} more (ztask now)", .{open.items.len - 10});
+
+    const title = try std.fmt.allocPrint(app.arena, "{s}{d} open task(s) left", .{
+        if (opts.reason.len > 0) try std.fmt.allocPrint(app.arena, "{s}: ", .{opts.reason}) else "", open.items.len,
+    });
+    try w.print("{s}\n{s}\n", .{ title, body.written() });
+    if (opts.dry_run) return w.writeAll("(dry run: nothing sent)\n");
+    if (!opts.push) return;
+
+    const outcomes = try notify.dispatch(app.io, app.arena, app.config_root, app.env, .{
+        .event = .unfinished,
+        .project = if (app.all_projects) "all projects" else app.project,
+        .task_id = if (open.items.len == 1) open.items[0].id else "work",
+        .task_title = title,
+        .note = body.written(),
+        .by = app.by,
+    }, .{});
+    if (outcomes.len == 0) return w.writeAll("No notifier wants `unfinished` events (ztask notify add ...).\n");
+    var sent: usize = 0;
+    for (outcomes) |o| if (o.err == null) {
+        sent += 1;
+    };
+    try notify.writeFailures(w, outcomes);
+    try w.print("Sent to {d} of {d} notifier(s).\n", .{ sent, outcomes.len });
+    if (sent == 0) return;
+    for (open.items) |t| try st.reminded.map.put(app.arena, t.id, ts_now);
+    try app.st.saveState(st);
+    var ids: std.ArrayList(u8) = .empty;
+    for (open.items, 0..) |t, i| {
+        if (i > 0) try ids.appendSlice(app.arena, ", ");
+        try ids.appendSlice(app.arena, t.id);
+    }
+    try app.log("", "remind", try std.fmt.allocPrint(app.arena, "unfinished: {s}", .{ids.items}));
 }
 
 // ------------------------------------------------------------------ Monday (read-only)

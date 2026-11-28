@@ -33,6 +33,16 @@ const usage =
     \\  now                              doing now / planned / blocked / recent activity
     \\  history [<task>] [-n <count>]
     \\
+    \\Handoffs between agents
+    \\  checkpoint [-t <task>] [<summary>] [--summary ..] [--next <how to take off>] [--files a,b]
+    \\                                   record where the task stands + how to continue (git state too);
+    \\                                   summary/next default to the last note/plan
+    \\  resume [<task>]                  the handoff brief: latest checkpoint + what happened since
+    \\  checkpoints [<task>]             list checkpoints
+    \\  remind [--stale 2h] [--force] [--dry-run] [--no-checkpoint]
+    \\                                   push open in_progress/blocked work to your notifiers
+    \\                                   (once per task until it moves; for cron / agent hooks)
+    \\
     \\Monday (read-only)
     \\  setup                            npm install + Playwright browser, once
     \\  scrape [<task>] [--import] [--url <board>] [--debug]
@@ -50,11 +60,12 @@ const usage =
     \\  account|team|profile list | show <name> | rm <name> [--force]
     \\  config [show] | get <dotted.path> | set <dotted.path> <value> | unset <dotted.path> | path
     \\
-    \\Notifications   (pushed on start / done / blocked / cancelled, and on --notify notes)
+    \\Notifications   (pushed on start / done / blocked / cancelled, --notify notes, and unfinished work
+    \\                 when an MCP session ends; `config set session_end notify|checkpoint|off`)
     \\  notify add|set <name> --type ntfy     --url https://ntfy.sh/<topic> [--token-env VAR]
     \\  notify add|set <name> --type telegram --token-env VAR --chat <chat id>
     \\  notify add|set <name> --type slack    --webhook-env VAR
-    \\                  [--events started,done,blocked,cancelled,attention] [--enabled true|false]
+    \\                  [--events started,done,blocked,cancelled,attention,unfinished] [--enabled true|false]
     \\  notify list | rm <name> | test [<name>]
     \\                                   secrets stay in env vars; config stores only their names
     \\
@@ -80,6 +91,7 @@ const Args = struct {
         "--note",  "--plan",  "--profile", "--home", "--project", "--account", "--team", "--boards", "--members", "--token-env",
         "--mode",  "--cdp-url", "--channel", "--browser-dir", "--headless", "--selectors",
         "--type",  "--url-env", "--chat", "--webhook-env", "--events", "--enabled",
+        "--summary", "--next", "--files", "--stale",
     };
 
     fn parse(arena: Allocator, raw: []const []const u8) !Args {
@@ -264,6 +276,7 @@ fn run(
             .project = ctx.project,
             .profile = ctx.profile,
             .env = ctx.env,
+            .dir = ctx.project_dir,
         };
         return srv.run();
     }
@@ -271,6 +284,7 @@ fn run(
     var app = try cmd.App.open(io, arena, ctx.home, ctx.profile, ctx.project);
     defer app.close();
     app.env = ctx.env;
+    app.dir = ctx.project_dir;
     app.all_projects = args.flag("--all-projects") or args.flag("-A");
     try dispatch(&app, arena, ctx, command, args, w);
     app.commit();
@@ -332,6 +346,22 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
         const id = if (args.pos(0).len > 0) (try cmd.resolve(app, w, args.pos(0))).id else "";
         return cmd.history(app, w, id, n);
     }
+    if (C.is(command, &.{ "checkpoint", "cp", "handoff" })) return cmd.checkpoint(app, w, task, .{
+        .summary = if (args.opt(&.{"--summary"})) |v| v else try args.rest(arena, 0),
+        .next = args.get(&.{"--next"}),
+        .files = try args.list(arena, &.{"--files"}) orelse &.{},
+    });
+    if (C.is(command, &.{ "resume", "takeoff", "pickup" })) return cmd.resumeTask(app, w, if (task.len > 0) task else args.pos(0));
+    if (C.is(command, &.{"checkpoints"})) return cmd.listCheckpoints(app, w, if (task.len > 0) task else args.pos(0));
+    if (C.is(command, &.{ "remind", "unfinished" })) {
+        const stale = args.get(&.{"--stale"});
+        return cmd.remind(app, w, .{
+            .stale_minutes = if (stale.len > 0) parseMinutes(stale) orelse return cmd.fail(w, "--stale takes minutes or a duration like 90m, 2h, 1d", .{}) else 0,
+            .force = args.flag("--force"),
+            .dry_run = args.flag("--dry-run"),
+            .auto_checkpoint = !args.flag("--no-checkpoint"),
+        });
+    }
     if (C.is(command, &.{ "account", "team", "profile" })) return manage(app, w, arena, command, args);
     if (C.is(command, &.{"config"})) {
         const sub = args.pos(0);
@@ -379,6 +409,26 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
         return cmd.ingest(app, w, args.pos(0), args.flag("--import"));
     }
     return cmd.fail(w, "unknown command \"{s}\" (see `ztask help`)", .{command});
+}
+
+/// "90", "90m", "2h", "1d" -> minutes.
+fn parseMinutes(s: []const u8) ?u64 {
+    if (s.len == 0) return null;
+    const unit: u64 = switch (s[s.len - 1]) {
+        'm' => 1,
+        'h' => 60,
+        'd' => 24 * 60,
+        else => 0,
+    };
+    const digits = if (unit == 0) s else s[0 .. s.len - 1];
+    const n = std.fmt.parseInt(u64, digits, 10) catch return null;
+    return n * (if (unit == 0) 1 else unit);
+}
+
+test "parseMinutes" {
+    try std.testing.expectEqual(@as(?u64, 120), parseMinutes("2h"));
+    try std.testing.expectEqual(@as(?u64, 45), parseMinutes("45"));
+    try std.testing.expect(parseMinutes("soon") == null);
 }
 
 /// `ztask account|team|profile <add|set|list|rm|use|show> [name] [options]`

@@ -18,6 +18,8 @@ const instructions =
     "Call update_task with a short note after each meaningful step and with plan for the next step. " ++
     "Status changes to in_progress/done/blocked/cancelled are pushed to the user's phone/chat automatically (if notifiers are configured); notes and plans are only logged. " ++
     "Set notify=true on update_task ONLY when the user must act or decide something (approve, answer, provide access); keep that note short and self-contained. " ++
+    "Before you stop with work unfinished (end of session, context running out, handing over), call checkpoint_task with summary (where it stands) and next (exactly how to take off from here); another agent continues with resume_task. " ++
+    "When a session ends with tasks still open, ztask writes an automatic checkpoint and tells the user (unfinished event). " ++
     "now_tasks shows the current picture. scrape_remote only READS the linked Monday item's description and updates; it never writes to Monday.";
 
 const status_enum = "\"enum\":[\"todo\",\"planned\",\"in_progress\",\"blocked\",\"done\",\"cancelled\"]";
@@ -34,6 +36,9 @@ const tools_json = "[" ++
     \\{"name":"update_task","description":"Update a local task's fields and/or append a progress note or planned next step to its log. Setting status=in_progress makes it the current task.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Task id or title fragment. Empty = current task"},"status":{"type":"string",
 ++ status_enum ++
     \\},"title":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"monday_url":{"type":"string"},"note":{"type":"string","description":"What was just done"},"plan":{"type":"string","description":"What you will do next"},"notify":{"type":"boolean","description":"Push this note to the user now. Only when they must act or decide; status changes are pushed automatically"}}}},
+    \\{"name":"checkpoint_task","description":"Record a handoff for a task so another agent (or a later session) can take off from here: where it stands, how to continue, files to read first. The git branch, commit and uncommitted files are captured automatically. Call it before you stop with the task unfinished.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"task":{"type":"string","description":"Task id or title fragment. Empty = current task"},"summary":{"type":"string","description":"Where things stand: what is done, what is half done, decisions made (default: the last note)"},"next":{"type":"string","description":"How to take off from here: concrete next steps, commands to run, open questions (default: the last plan)"},"files":{"type":"array","items":{"type":"string"},"description":"Files the next agent should read first (default: the uncommitted files)"}}}},
+    \\{"name":"resume_task","description":"Read the handoff for a task: its latest checkpoint (summary, next steps, files, git state compared to now) and everything logged since. Use it when picking up work another agent or session left.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Task id or title fragment. Empty = current task"}}}},
+    \\{"name":"list_checkpoints","description":"List checkpoints (handoffs) of the project, or of one task.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Only this task"}}}},
     \\{"name":"scrape_remote","description":"READ-ONLY: open Monday with Playwright and refresh the description and updates of tasks linked to Monday items. May open a browser window. import=true also creates local tasks for board items assigned to the user.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Only this task; empty = all open linked tasks"},"import":{"type":"boolean"},"url":{"type":"string","description":"Board URL for import (default: config board_url)"},"debug":{"type":"boolean"}}}},
     \\{"name":"draft_update","description":"Text for the next update on the linked Monday item: local progress and plans logged since the latest Monday update. Does not post anything.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string"}}}},
     \\{"name":"task_history","description":"Recent progress log events.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Only this task"},"limit":{"type":"integer","default":30}}}},
@@ -55,6 +60,10 @@ pub const Server = struct {
     profile: []const u8 = "",
     /// process environment (notifier secrets)
     env: ?*const std.process.Environ.Map = null,
+    /// folder the server works in (git state for checkpoints)
+    dir: []const u8 = "",
+    /// tasks this session wrote to, checked for unfinished work when the session ends
+    touched: std.StringArrayHashMapUnmanaged(void) = .empty,
 
     pub fn run(srv: *Server) !void {
         var in_buf: [1 << 20]u8 = undefined;
@@ -74,7 +83,7 @@ pub const Server = struct {
                     continue;
                 },
                 else => return err,
-            } orelse return; // EOF: client went away
+            } orelse return srv.sessionEnd(); // EOF: client went away
             const trimmed = std.mem.trim(u8, line, " \r\t");
             if (trimmed.len == 0) continue;
             srv.handle(arena_state.allocator(), trimmed, &out.interface) catch |err| {
@@ -162,9 +171,39 @@ pub const Server = struct {
         defer app.close();
         app.by = srv.client;
         app.env = srv.env;
+        app.dir = srv.dir;
         app.all_projects = boolean(args, "all_projects");
         try dispatchTool(&app, arena, name, args, w);
+        for (app.touched.items) |id| if (!srv.touched.contains(id)) {
+            try srv.touched.put(srv.perm, try srv.perm.dupe(u8, id), {});
+        };
         app.commit();
+    }
+
+    /// The client went away: tasks this session left open get an automatic
+    /// checkpoint (when there is progress since the last one) and an
+    /// `unfinished` push. `config set session_end checkpoint|off` tones it down.
+    fn sessionEnd(srv: *Server) void {
+        if (srv.touched.count() == 0) return;
+        var arena_state: std.heap.ArenaAllocator = .init(srv.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var app = cmd.App.open(srv.io, arena, srv.home, srv.profile, srv.project) catch return;
+        defer app.close();
+        const mode = @import("config.zig").str(app.config_root, "session_end");
+        if (eql(mode, "off")) return;
+        app.by = srv.client;
+        app.env = srv.env;
+        app.dir = srv.dir;
+        var out: Io.Writer.Allocating = .init(arena);
+        cmd.remind(&app, &out.writer, .{
+            .tasks = srv.touched.keys(),
+            .reason = "session ended",
+            .auto_checkpoint = true,
+            .push = !eql(mode, "checkpoint"),
+        }) catch |err| std.log.warn("session end check failed: {t}", .{err});
+        app.commit();
+        std.log.info("session end: {s}", .{std.mem.trimEnd(u8, out.written(), "\n")});
     }
 
     fn dispatchTool(app_ptr: *cmd.App, arena: Allocator, name: []const u8, args: std.json.Value, w: *Io.Writer) cmd.Error!void {
@@ -207,6 +246,13 @@ pub const Server = struct {
             .debug = boolean(args, "debug"),
         });
         if (eql(name, "draft_update")) return cmd.draftUpdate(app, w, task);
+        if (eql(name, "checkpoint_task")) return cmd.checkpoint(app, w, task, .{
+            .summary = str(args, "summary"),
+            .next = str(args, "next"),
+            .files = try strings(arena, args, "files") orelse &.{},
+        });
+        if (eql(name, "resume_task")) return cmd.resumeTask(app, w, task);
+        if (eql(name, "list_checkpoints")) return cmd.listCheckpoints(app, w, task);
         if (eql(name, "task_history")) {
             const limit = integer(args, "limit") orelse 30;
             const id = if (task.len > 0) (try cmd.resolve(app, w, task)).id else "";
