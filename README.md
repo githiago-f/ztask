@@ -58,6 +58,18 @@ curl -fsSL https://raw.githubusercontent.com/githiago-f/ztask/main/install.sh | 
 A specific version: `curl -fsSL .../install.sh | bash -s -- v0.1.0`. To read the script before
 running it, see [`install.sh`](install.sh).
 
+**Update** (Linux, any distro): run the same command again. It installs the latest release over
+the old one (on Arch it upgrades the `ztask-bin` package) and stops early if you are already up
+to date:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/githiago-f/ztask/main/install.sh | bash
+ztask version
+```
+
+`FORCE=1` reinstalls the same version: `curl -fsSL .../install.sh | FORCE=1 bash`. Restart your
+agent afterwards (or reconnect its MCP server) so it runs the new `ztask mcp`.
+
 Prefer doing it by hand on Arch:
 
 ```sh

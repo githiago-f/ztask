@@ -4,6 +4,9 @@
 #   curl -fsSL https://raw.githubusercontent.com/githiago-f/ztask/main/install.sh | bash
 #   curl -fsSL .../install.sh | bash -s -- v0.1.0        # a specific version
 #
+# Run it again to update: it exits early when that version is already installed
+# (FORCE=1 reinstalls anyway).
+#
 # Arch Linux (and derivatives with makepkg): builds and installs the ztask-bin package
 # with pacman, so `pacman -R ztask-bin` removes it.
 # Other distros: installs the static binary to $PREFIX/bin (default ~/.local/bin,
@@ -32,6 +35,15 @@ if [ -z "$TAG" ]; then
   TAG="${TAG##*/}"
 fi
 [[ "$TAG" == v* ]] || die "could not determine the release tag (got '$TAG')"
+if [ -z "${FORCE:-}" ] && command -v ztask >/dev/null 2>&1; then
+  CUR="$(ztask version 2>/dev/null || true)"
+  CUR="v${CUR##* }"
+  if [ "$CUR" = "$TAG" ]; then
+    echo "==> ztask $TAG is already installed ($(command -v ztask)); FORCE=1 reinstalls"
+    exit 0
+  fi
+  echo "==> updating ztask $CUR -> $TAG"
+fi
 echo "==> ztask $TAG for linux-$ARCH"
 
 TMP="$(mktemp -d)"
