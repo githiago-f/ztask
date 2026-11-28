@@ -193,3 +193,7 @@ Pushing a `v*` tag runs `.github/workflows/release.yml`. It cross-compiles Linux
 publishes them with SHA256 checksums to a GitHub release.
 
 Requires Zig 0.17.1.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

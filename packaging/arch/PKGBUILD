@@ -7,7 +7,7 @@ pkgrel=1
 pkgdesc="Local task manager for coding agents (MCP server + CLI), with push notifications"
 arch=('x86_64' 'aarch64')
 url="https://github.com/githiago-f/ztask"
-license=('unknown')
+license=('MIT')
 provides=('ztask')
 conflicts=('ztask')
 optdepends=('nodejs: Monday browser scraper'
@@ -21,6 +21,7 @@ options=('!strip' '!debug')
 package() {
   cd "ztask-v$pkgver-linux-$CARCH"
   install -Dm755 ztask "$pkgdir/usr/bin/ztask"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/ztask/README.md"
   install -Dm644 skills/ztask/SKILL.md "$pkgdir/usr/share/ztask/skills/ztask/SKILL.md"
   cp -r integrations "$pkgdir/usr/share/ztask/"
