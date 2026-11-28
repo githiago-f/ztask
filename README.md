@@ -276,13 +276,16 @@ with the `--how` steps numbered (separate them with `;` or newlines), then `Resu
 | `resume_task`   | `resume [<task>]`                    | read the latest handoff and what happened since |
 | `list_checkpoints` | `checkpoints [<task>]`            | list handoffs |
 | -               | `remind [--stale 2h] [--force] [--dry-run] [--no-checkpoint]` | push open work to your notifiers |
+| `digest_tasks`  | `digest [--push]`                    | pending task titles now; `--push` sends them |
+| `run_schedule`  | `schedule run <name>`                | run a job now |
+| `send_handoff`  | `manager send [<id>]`                | push a manager handoff now |
 | `add_schedule`  | `schedule add <name> --at "<when>" (--digest \| --run "<cmd>") [--dir] [--once] [--no-catch-up]` | run a job at set times, made up after downtime |
 | `list_schedules` | `schedule list`                     | jobs, next/last run, timer status |
 | `remove_schedule` | `schedule rm <name>`               | delete a job |
-| -               | `schedule run\|enable\|disable <name>`, `schedule tick [--dry-run]`, `schedule install [--uninstall]` | run by hand, the timer's tick, set up the timer |
+| -               | `schedule enable\|disable <name>`, `schedule tick [--dry-run]`, `schedule install [--uninstall]` | run by hand, the timer's tick, set up the timer |
 | `manager_handoff` | `manager add [-t <task>] --to <name> --intro .. --why .. --how "a; b" --outcome .. [--text ..]` | save a handoff for your manager |
 | `list_handoffs` | `manager list [--all]`, `manager show <id>` | pending handoffs, one's text |
-| -               | `manager send [<id>]`, `manager rm <id>` | push now, delete |
+| -               | `manager rm <id>`                     | delete a handoff |
 | `init_tasks`    | `init`                               | create `.ztask/` |
 
 Statuses: `todo`, `planned`, `in_progress` (sets the current task), `blocked`, `done`, `cancelled`.

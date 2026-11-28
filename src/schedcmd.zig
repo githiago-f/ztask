@@ -205,6 +205,19 @@ fn execute(app: *App, w: *Io.Writer, job: store.Job, info: RunInfo, z: sched.Zon
     return res;
 }
 
+/// `ztask digest [--push]` / digest_tasks: the digest now, optionally pushed.
+pub fn digestNow(app: *App, w: *Io.Writer, project: []const u8, push: bool) Error!void {
+    if (!push) {
+        var body: Io.Writer.Allocating = .init(app.arena);
+        const n = try digest(app, &body.writer, project);
+        return w.print("{d} pending task{s}\n{s}\n", .{ n, if (n == 1) "" else "s", body.written() });
+    }
+    _ = try execute(app, w, .{ .name = "digest", .when = "", .kind = "digest", .project = project }, .{}, zone(app));
+    var body: Io.Writer.Allocating = .init(app.arena);
+    _ = try digest(app, &body.writer, project);
+    try w.print("{s}\n", .{body.written()});
+}
+
 /// Pending (todo / planned / in progress / blocked) task titles, doing-now first.
 /// Returns how many there are.
 fn digest(app: *App, w: *Io.Writer, project: []const u8) !usize {

@@ -45,6 +45,9 @@ const usage =
     \\                                   push open in_progress/blocked work to your notifiers
     \\                                   (once per task until it moves; for cron / agent hooks)
     \\
+    \\  digest [--push]                  pending task titles (every project; --project to narrow);
+    \\                                   --push also sends them to your notifiers
+    \\
     \\Schedules  (a systemd user timer ticks every minute + at boot; runs missed while the machine
     \\            was off are made up once and reported)
     \\  schedule add <name> --at "<when>" (--digest | --run "<shell command>") [--dir <folder>]
@@ -381,6 +384,7 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
             .auto_checkpoint = !args.flag("--no-checkpoint"),
         });
     }
+    if (C.is(command, &.{ "digest", "pending" })) return schedcmd.digestNow(app, w, if (args.opt(&.{"--project"}) != null) ctx.project else "", args.flag("--push"));
     if (C.is(command, &.{ "schedule", "schedules", "cron" })) {
         const sub = if (args.pos(0).len > 0) args.pos(0) else "list";
         const name = args.pos(1);

@@ -1,6 +1,6 @@
 ---
 name: ztask
-description: Keep the user up to date with what you plan to do and what you are doing right now, using the local ztask task manager (.ztask folder). Use at the start of any non-trivial work, whenever you change what you are working on, after each meaningful step, when blocked, and when the user asks about status, progress, plans or their Monday.com tasks.
+description: Keep the user up to date with what you plan to do and what you are doing right now, using the local ztask task manager (.ztask folder). Use at the start of any non-trivial work, whenever you change what you are working on, after each meaningful step, when blocked, when the user asks about status, progress, plans or their Monday.com tasks, when they ask for a digest of pending tasks or for something to run at a set time (daily digest, weekly PR, reminders), and when they ask for a handoff, proposal or update for their manager.
 ---
 
 # ztask: local task manager for you and the user
@@ -56,11 +56,20 @@ how to take off from there. ztask adds the git branch, commit and uncommitted fi
 
 ## Handoffs for managers
 
-When the user asks for a handoff, proposal or status update for their manager, save it with
-`manager_handoff` (`ztask manager add --to <name> --intro .. --why .. --how "step; step" --outcome ..`).
-ztask pushes it to the user when they are back at work (after the machine was off, or at the
-start of the day), ready to forward. Write it in the user's language, plainly, for someone
-without your context, with one concrete example in `why`. The fields render as:
+When the user asks for a handoff, proposal or status update for their manager ("write a
+handoff for Samuel", "propose this to my manager"), you write it; do not hand the writing back.
+
+1. Gather the facts first: the task (`get_task`, `resume_task`), its log, the code or data you
+   worked on. Find one real, concrete example of the problem (a value, an error, an incident).
+2. Save it with `manager_handoff` (`ztask manager add [-t <task>] --to <name> --intro ..
+   --why .. --how "step; step" --outcome ..`). `to` is the manager's first name; ask only if
+   you cannot tell who it is for.
+3. Show the user the rendered text it returns. ztask pushes it to them when they are back at
+   work (after the machine was off, or at the start of the day), ready to forward;
+   `send_handoff` (`ztask manager send <id>`) sends it now. `list_handoffs` lists them.
+
+Write it in the user's language, plainly, for a manager without your context: short sentences,
+no internal jargon, the concrete example in `why`, steps a manager can follow. The fields render as:
 
 ```
 <to>, <intro: what you propose or report, and where it came from>
@@ -73,7 +82,17 @@ Como pretendemos fazer:
 Resultado esperado: <outcome>
 ```
 
-## Schedules
+## Digests and schedules
+
+- "What is pending?", "send me a digest": `digest_tasks` (`ztask digest`) lists the titles of
+  every open task; `push: true` (`--push`) also sends it to the user's phone/chat.
+- "Every day at 9, send me ...", "on Monday at 9, open a PR": `add_schedule`. For the digest,
+  `digest: true`. For anything else, `command`: a shell command or script run in `dir`. When
+  the job needs an agent, use a non-interactive agent command the user already has. Confirm
+  the job with the user before you add a `command` that changes things (pushes, PRs, messages).
+- `list_schedules` shows next/last runs and whether the timer is installed. If it is not, tell
+  the user to run `ztask schedule install` once. `run_schedule` runs a job now,
+  `remove_schedule` deletes one.
 
 `add_schedule` (`ztask schedule add <name> --at "<when>" --digest | --run "<command>"`) runs the
 pending-task digest or a shell command at set local times: `"daily 09:00"`, `"weekdays 18:30"`,

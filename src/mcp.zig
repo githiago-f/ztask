@@ -23,8 +23,8 @@ const instructions =
     "Before you stop with work unfinished (end of session, context running out, handing over), call checkpoint_task with summary (where it stands) and next (exactly how to take off from here); another agent continues with resume_task. " ++
     "When a session ends with tasks still open, ztask writes an automatic checkpoint and tells the user (unfinished event). " ++
     "now_tasks shows the current picture. " ++
-    "When the user wants something done at a set time (a daily digest, a weekly PR, a reminder), use add_schedule; runs missed while the machine was off are made up once and reported. " ++
-    "When the user asks for a handoff or update for their manager, write it with manager_handoff in the user's language and their model (intro, why it matters, numbered plan, expected result); ztask sends it to the user when they are back at work, ready to forward. " ++
+    "When the user asks what is pending, for a digest, or to be sent one, use digest_tasks (push=true sends it). When the user wants something done at a set time (a daily digest, a weekly PR, a reminder), use add_schedule; runs missed while the machine was off are made up once and reported. " ++
+    "When the user asks for a handoff, proposal or update for their manager, gather the facts from the task, its log and the code, then write it with manager_handoff in the user's language and their model (intro naming the origin, why it matters with a real example, numbered plan, expected result); ztask sends it to the user when they are back at work (send_handoff sends it now). " ++
     "scrape_remote only READS the linked Monday item's description and updates; it never writes to Monday.";
 
 const status_enum = "\"enum\":[\"todo\",\"planned\",\"in_progress\",\"blocked\",\"done\",\"cancelled\"]";
@@ -52,6 +52,9 @@ const tools_json = "[" ++
     \\{"name":"remove_schedule","description":"Delete a scheduled job.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
     \\{"name":"manager_handoff","description":"Save a handoff for the user's manager: the message the user will forward (a task to propose, where work stands). ztask pushes it to the user when they are back at work (after the machine was off, or at the start of the day). Write it in the user's language, plainly, with a concrete example. Rendered as '<to>, <intro>', then 'Por que importa: <why>', then 'Como pretendemos fazer:' with the numbered how steps, then 'Resultado esperado: <outcome>'.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"task":{"type":"string","description":"Task id or title fragment it is about (optional)"},"to":{"type":"string","description":"The manager's name, e.g. Samuel"},"intro":{"type":"string","description":"Opening after the name: what is proposed or reported and where it came from, e.g. 'queria propor uma tarefa que saiu da call X: ...'"},"why":{"type":"string","description":"Why it matters: the problem today, with a real example"},"how":{"type":"array","items":{"type":"string"},"description":"The plan, one step per item (numbered when rendered)"},"outcome":{"type":"string","description":"Expected result"},"text":{"type":"string","description":"The whole message, used instead of the fields above"}}}},
     \\{"name":"list_handoffs","description":"Handoffs for managers: pending ones (all=true: sent ones too). With id, the full text of one.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"all":{"type":"boolean"},"id":{"type":"string","description":"H-3: print this handoff's text"}}}},
+    \\{"name":"digest_tasks","description":"The pending-task digest now: titles of every todo/planned/in-progress/blocked task (every project unless project is given). push=true also sends it to the user's notifiers. To send it at set times, use add_schedule with digest=true.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Only this project (default: every project)"},"push":{"type":"boolean","description":"Also send it to the user's phone/chat"}}}},
+    \\{"name":"run_schedule","description":"Run a scheduled job now (its schedule is unchanged) and push its result.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
+    \\{"name":"send_handoff","description":"Push a manager handoff to the user now instead of waiting until they are back at work. Empty id = every pending one.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"H-3; empty = all pending"}}}},
     \\{"name":"init_tasks","description":"Initialise the global ztask store (~/.ztask) and optionally a Monday account/profile. Normally not needed: the store is created on first use.","inputSchema":{"type":"object","properties":{"board_url":{"type":"string"},"user":{"type":"string","description":"The user's name as shown on Monday"}}}}
 ++ "]";
 
@@ -274,6 +277,12 @@ pub const Server = struct {
             .replace = boolean(args, "replace"),
         });
         if (eql(name, "list_schedules")) return schedcmd.list(app, w);
+        if (eql(name, "digest_tasks")) return schedcmd.digestNow(app, w, str(args, "project"), boolean(args, "push"));
+        if (eql(name, "run_schedule")) return schedcmd.runNow(app, w, str(args, "name"));
+        if (eql(name, "send_handoff")) {
+            _ = try handoffcmd.send(app, w, str(args, "id"), "sent by an agent");
+            return;
+        }
         if (eql(name, "remove_schedule")) return schedcmd.remove(app, w, str(args, "name"));
         if (eql(name, "manager_handoff")) return handoffcmd.add(app, w, .{
             .task = task,
