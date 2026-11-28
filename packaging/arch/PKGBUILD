@@ -1,0 +1,29 @@
+# Maintainer: githiago-f
+# Installs the prebuilt static ztask binary from a GitHub release.
+# The release workflow fills in @VERSION@ and the checksums.
+pkgname=ztask-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Local task manager for coding agents (MCP server + CLI), with push notifications"
+arch=('x86_64' 'aarch64')
+url="https://github.com/githiago-f/ztask"
+license=('unknown')
+provides=('ztask')
+conflicts=('ztask')
+optdepends=('nodejs: Monday browser scraper'
+            'npm: install scraper dependencies')
+source_x86_64=("$url/releases/download/v$pkgver/ztask-v$pkgver-linux-x86_64.tar.gz")
+source_aarch64=("$url/releases/download/v$pkgver/ztask-v$pkgver-linux-aarch64.tar.gz")
+sha256sums_x86_64=('@SHA_X86_64@')
+sha256sums_aarch64=('@SHA_AARCH64@')
+options=('!strip' '!debug')
+
+package() {
+  cd "ztask-v$pkgver-linux-$CARCH"
+  install -Dm755 ztask "$pkgdir/usr/bin/ztask"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/ztask/README.md"
+  install -Dm644 skills/ztask/SKILL.md "$pkgdir/usr/share/ztask/skills/ztask/SKILL.md"
+  cp -r integrations "$pkgdir/usr/share/ztask/"
+  [ -f GEMINI.md ] && install -Dm644 GEMINI.md "$pkgdir/usr/share/ztask/GEMINI.md"
+  [ -f gemini-extension.json ] && install -Dm644 gemini-extension.json "$pkgdir/usr/share/ztask/gemini-extension.json"
+}
