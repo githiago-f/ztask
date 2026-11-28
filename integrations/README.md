@@ -11,6 +11,9 @@ The skill (`skills/ztask/SKILL.md`) tells the model *when* to use the tools. Ins
 
 ## Claude Code
 
+As a plugin (MCP server + skill): `claude plugin marketplace add githiago-f/ztask && claude plugin install ztask@ztask`.
+Manually:
+
 ```sh
 claude mcp add --scope user ztask -- ztask mcp    # once, for every project
 ztask install-skill .claude/skills                # project skill
@@ -21,13 +24,14 @@ ztask install-skill .claude/skills                # project skill
 
 As an extension (bundles the MCP server and GEMINI.md context):
 ```sh
-gemini extensions install https://github.com/<you>/ztask     # or: gemini extensions link .
+gemini extensions install https://github.com/githiago-f/ztask     # or: gemini extensions link .
 ```
 Or add `gemini.settings.json` to `~/.gemini/settings.json` / `.gemini/settings.json`.
 
 ## Codex CLI
 
-Append `codex.config.toml` to `~/.codex/config.toml`, and copy `integrations/AGENTS.md` into your
+As a plugin (MCP server + skill): `codex plugin marketplace add githiago-f/ztask && codex plugin add ztask@ztask`.
+Manually: Append `codex.config.toml` to `~/.codex/config.toml`, and copy `integrations/AGENTS.md` into your
 project (or merge it into your existing AGENTS.md). Codex also loads skills from
 `~/.codex/skills`: `ztask install-skill ~/.codex/skills`.
 

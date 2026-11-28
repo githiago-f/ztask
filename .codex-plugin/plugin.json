@@ -1,0 +1,22 @@
+{
+  "name": "ztask",
+  "version": "0.1.0",
+  "description": "Local task manager for coding agents: the agent records what it plans and what it is doing now, with push notifications. Needs the ztask binary on PATH.",
+  "author": { "name": "githiago-f", "url": "https://github.com/githiago-f" },
+  "homepage": "https://github.com/githiago-f/ztask",
+  "repository": "https://github.com/githiago-f/ztask",
+  "license": "MIT",
+  "keywords": ["tasks", "mcp", "monday", "notifications"],
+  "skills": "./skills/",
+  "mcpServers": "./integrations/plugin.mcp.json",
+  "interface": {
+    "displayName": "ztask",
+    "shortDescription": "Track what the agent plans and is doing now",
+    "longDescription": "ztask keeps tasks for every project in a local git-backed store (~/.ztask). The agent creates planned tasks, marks the one it is working on, and logs notes; status changes can be pushed to your phone via ntfy, Telegram or Slack. Monday.com items are read only.",
+    "developerName": "githiago-f",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Write"],
+    "websiteURL": "https://github.com/githiago-f/ztask",
+    "defaultPrompt": ["Show what you are doing now and what is planned in ztask"]
+  }
+}

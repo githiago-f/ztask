@@ -1,0 +1,15 @@
+{
+  "name": "ztask",
+  "description": "ztask: local task manager for coding agents (MCP server + skill).",
+  "owner": {
+    "name": "githiago-f",
+    "url": "https://github.com/githiago-f"
+  },
+  "plugins": [
+    {
+      "name": "ztask",
+      "source": "./",
+      "description": "Local task manager for coding agents (MCP server + skill). Needs the ztask binary on PATH."
+    }
+  ]
+}

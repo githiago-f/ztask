@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "ztask": { "command": "ztask", "args": ["mcp"] }
+  }
+}

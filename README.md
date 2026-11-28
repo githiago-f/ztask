@@ -209,12 +209,102 @@ If a scrape returns empty descriptions or updates, run `ztask scrape --debug`. I
 `snapshots/debug/item.html` and `item.png`, so you can fix the selectors in your layout file.
 Inline `profiles.<name>.selectors.<key>` overrides still work and take precedence.
 
-## Agents
+## Agent plugins
 
-- MCP: `ztask mcp` (newline-delimited JSON-RPC 2.0 on stdin/stdout, logs on stderr).
-- Skill: `skills/ztask/SKILL.md` (`ztask install-skill <dir>`).
-- Per-harness config: [integrations/](integrations/README.md). Gemini CLI can install the repo
-  directly as an extension (`gemini-extension.json` + `GEMINI.md`).
+Every agent talks to the same binary: `ztask mcp` is an MCP server over stdio (newline-delimited
+JSON-RPC 2.0 on stdin/stdout, logs on stderr). The skill (`skills/ztask/SKILL.md`, or
+`integrations/AGENTS.md` for agents without skills) tells the model *when* to use it.
+
+**Install the `ztask` binary first** (see [Install](#install)): every plugin below starts
+`ztask mcp` from your `PATH`.
+
+### Claude Code
+
+This repo is a Claude Code plugin marketplace. The plugin bundles the MCP server and the skill:
+
+```sh
+claude plugin marketplace add githiago-f/ztask
+claude plugin install ztask@ztask
+```
+
+Or inside a session: `/plugin marketplace add githiago-f/ztask`, then `/plugin install ztask@ztask`.
+Update with `claude plugin marketplace update ztask && claude plugin update ztask@ztask`.
+
+Without the plugin: `claude mcp add --scope user ztask -- ztask mcp` and
+`ztask install-skill ~/.claude/skills`.
+
+### Codex CLI
+
+This repo is also a Codex plugin marketplace (MCP server + skill):
+
+```sh
+codex plugin marketplace add githiago-f/ztask
+codex plugin add ztask@ztask
+```
+
+Update with `codex plugin marketplace upgrade ztask`. Without the plugin:
+`codex mcp add ztask -- ztask mcp` and `ztask install-skill ~/.codex/skills`.
+
+### Gemini CLI
+
+The repo is a Gemini CLI extension (MCP server + `GEMINI.md` context):
+
+```sh
+gemini extensions install https://github.com/githiago-f/ztask
+```
+
+Update with `gemini extensions update ztask`. Or merge
+[`integrations/gemini.settings.json`](integrations/gemini.settings.json) into `~/.gemini/settings.json`.
+
+### opencode
+
+Add the server to `~/.config/opencode/opencode.json` (or a project `opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "ztask": { "type": "local", "command": ["ztask", "mcp"], "enabled": true }
+  }
+}
+```
+
+Then install the skill: `ztask install-skill .opencode/skills` in a project. opencode also reads
+`.claude/skills` and `.agents/skills`, so a skill installed for Claude Code works here too.
+
+### Cursor (editor and `cursor-agent`)
+
+Add to `~/.cursor/mcp.json` (all projects) or `.cursor/mcp.json` (one project):
+
+```json
+{
+  "mcpServers": {
+    "ztask": { "command": "ztask", "args": ["mcp"] }
+  }
+}
+```
+
+Copy [`integrations/AGENTS.md`](integrations/AGENTS.md) into the project root (or merge it into
+your `AGENTS.md`) so the agent knows when to use the tools.
+
+### DeepSeek
+
+DeepSeek models run inside a harness, so set ztask up in that harness: opencode, Cline, Roo
+Code, Continue, Goose, or any other MCP client configured with a DeepSeek model. If the harness has
+no MCP support, give the model `integrations/AGENTS.md` and let it run the `ztask` CLI through its
+shell tool. Every MCP tool has a CLI equivalent.
+
+### Others (Windsurf, Cline, VS Code / Copilot, Zed, …)
+
+Most clients take the same `mcpServers` JSON as Cursor
+([`integrations/generic.mcp.json`](integrations/generic.mcp.json)); put it in the client's MCP
+config file (Windsurf: `~/.codeium/windsurf/mcp_config.json`). VS Code uses `.vscode/mcp.json`
+with a `servers` key: `{"servers": {"ztask": {"type": "stdio", "command": "ztask", "args": ["mcp"]}}}`.
+Add `integrations/AGENTS.md` (or the skill) as the agent's context.
+
+Start the server elsewhere than the project folder? Pass `--dir <folder>` or `--project <name>`
+(e.g. `"args": ["mcp", "--project", "myapp"]`), or set `ZTASK_PROJECT`. More details:
+[integrations/](integrations/README.md).
 
 ## Releases
 

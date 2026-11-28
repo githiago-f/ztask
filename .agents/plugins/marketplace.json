@@ -1,0 +1,12 @@
+{
+  "name": "ztask",
+  "interface": { "displayName": "ztask" },
+  "plugins": [
+    {
+      "name": "ztask",
+      "source": { "source": "local", "path": "./" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}
