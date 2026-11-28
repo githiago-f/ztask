@@ -1,0 +1,308 @@
+//! Model Context Protocol server over stdio: newline-delimited JSON-RPC 2.0 on
+//! stdin/stdout. Diagnostics go to stderr only, so stdout stays a clean channel.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const cmd = @import("commands.zig");
+const store = @import("store.zig");
+const version = @import("build_options").version;
+
+const known_versions = [_][]const u8{ "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25" };
+const default_version = "2025-06-18";
+
+const instructions =
+    "ztask is the user's LOCAL task manager. Use it to keep the user up to date with what you plan to do and what you are doing right now. " ++
+    "Tasks from all projects live in one store; every view is scoped to the current project unless all_projects=true. " ++
+    "Before starting work: list_tasks/search_tasks to find an existing task, otherwise create_task. " ++
+    "Use status=planned for things you intend to do, in_progress for what you are doing now (only one at a time), blocked with a note when stuck, done when finished. " ++
+    "Call update_task with a short note after each meaningful step and with plan for the next step. " ++
+    "Status changes to in_progress/done/blocked/cancelled are pushed to the user's phone/chat automatically (if notifiers are configured); notes and plans are only logged. " ++
+    "Set notify=true on update_task ONLY when the user must act or decide something (approve, answer, provide access); keep that note short and self-contained. " ++
+    "now_tasks shows the current picture. scrape_remote only READS the linked Monday item's description and updates; it never writes to Monday.";
+
+const status_enum = "\"enum\":[\"todo\",\"planned\",\"in_progress\",\"blocked\",\"done\",\"cancelled\"]";
+
+const tools_json = "[" ++
+    \\{"name":"list_tasks","description":"List local tasks (done/cancelled hidden unless all=true).","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"all":{"type":"boolean","description":"Include done and cancelled tasks"}}}},
+    \\{"name":"filter_tasks","description":"List local tasks matching fields.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"status":{"type":"string","description":"One or more statuses, comma separated: todo,planned,in_progress,blocked,done,cancelled"},"priority":{"type":"string"},"tag":{"type":"string"},"linked":{"type":"boolean","description":"true = only tasks linked to Monday, false = only unlinked"},"all":{"type":"boolean","description":"Include done/cancelled when status is not given"}}}},
+    \\{"name":"search_tasks","description":"Full-text search (every word must match) over local titles, descriptions, tags, progress notes and scraped Monday descriptions/updates.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"query":{"type":"string"},"all":{"type":"boolean","description":"Include cancelled tasks"}},"required":["query"]}},
+    \\{"name":"get_task","description":"Full details of one task: fields, scraped Monday description/updates and its progress log.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Task id (T-3 or 3), Monday item id, or part of the title. Empty = current task"}}}},
+    \\{"name":"now_tasks","description":"What is being done now, what is planned, what is blocked, plus recent activity. Use this to brief the user.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"}}}},
+    \\{"name":"create_task","description":"Create a local task. Link it to a Monday item with monday_url to be able to scrape its updates.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"title":{"type":"string"},"description":{"type":"string"},"status":{"type":"string",
+++ status_enum ++
+    \\,"default":"todo"},"priority":{"type":"string","enum":["low","medium","high","critical"]},"tags":{"type":"array","items":{"type":"string"}},"monday_url":{"type":"string","description":"Monday item URL (.../pulses/<id>) or item id"}},"required":["title"]}},
+    \\{"name":"update_task","description":"Update a local task's fields and/or append a progress note or planned next step to its log. Setting status=in_progress makes it the current task.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Task id or title fragment. Empty = current task"},"status":{"type":"string",
+++ status_enum ++
+    \\},"title":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"monday_url":{"type":"string"},"note":{"type":"string","description":"What was just done"},"plan":{"type":"string","description":"What you will do next"},"notify":{"type":"boolean","description":"Push this note to the user now. Only when they must act or decide; status changes are pushed automatically"}}}},
+    \\{"name":"scrape_remote","description":"READ-ONLY: open Monday with Playwright and refresh the description and updates of tasks linked to Monday items. May open a browser window. import=true also creates local tasks for board items assigned to the user.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Only this task; empty = all open linked tasks"},"import":{"type":"boolean"},"url":{"type":"string","description":"Board URL for import (default: config board_url)"},"debug":{"type":"boolean"}}}},
+    \\{"name":"draft_update","description":"Text for the next update on the linked Monday item: local progress and plans logged since the latest Monday update. Does not post anything.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string"}}}},
+    \\{"name":"task_history","description":"Recent progress log events.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Only this task"},"limit":{"type":"integer","default":30}}}},
+    \\{"name":"init_tasks","description":"Initialise the global ztask store (~/.ztask) and optionally a Monday account/profile. Normally not needed: the store is created on first use.","inputSchema":{"type":"object","properties":{"board_url":{"type":"string"},"user":{"type":"string","description":"The user's name as shown on Monday"}}}}
+++ "]";
+
+pub const Server = struct {
+    io: Io,
+    gpa: Allocator,
+    /// Lives for the whole process (root path, client name).
+    perm: Allocator,
+    /// Directory where `.ztask` is searched for (and created by ztask_init).
+    /// The global store (ZTASK_HOME / ~/.ztask).
+    home: []const u8,
+    /// Project the server was started for (git root name or --project); tools may override it.
+    project: []const u8,
+    client: []const u8 = "mcp",
+    /// --profile / ZTASK_PROFILE given to `ztask mcp` ("" = config's active profile)
+    profile: []const u8 = "",
+    /// process environment (notifier secrets)
+    env: ?*const std.process.Environ.Map = null,
+
+    pub fn run(srv: *Server) !void {
+        var in_buf: [1 << 20]u8 = undefined;
+        var in = Io.File.stdin().readerStreaming(srv.io, &in_buf);
+        var out_buf: [16 * 1024]u8 = undefined;
+        var out = Io.File.stdout().writerStreaming(srv.io, &out_buf);
+        var arena_state: std.heap.ArenaAllocator = .init(srv.gpa);
+        defer arena_state.deinit();
+
+        std.log.info("ztask {s} MCP server on stdio (store: {s}, project: {s})", .{ version, srv.home, srv.project });
+        while (true) {
+            _ = arena_state.reset(.retain_capacity);
+            const line = in.interface.takeDelimiter('\n') catch |err| switch (err) {
+                error.StreamTooLong => {
+                    std.log.err("request larger than {d} bytes, dropped", .{in_buf.len});
+                    _ = in.interface.discardDelimiterInclusive('\n') catch return;
+                    continue;
+                },
+                else => return err,
+            } orelse return; // EOF: client went away
+            const trimmed = std.mem.trim(u8, line, " \r\t");
+            if (trimmed.len == 0) continue;
+            srv.handle(arena_state.allocator(), trimmed, &out.interface) catch |err| {
+                std.log.err("failed to handle request: {t}", .{err});
+            };
+            try out.interface.flush();
+        }
+    }
+
+    fn handle(srv: *Server, arena: Allocator, line: []const u8, out: *Io.Writer) !void {
+        const req = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch {
+            return writeError(out, .null, -32700, "parse error");
+        };
+        if (req != .object) return writeError(out, .null, -32600, "invalid request");
+        const id = req.object.get("id");
+        const method = str(req, "method");
+        const params = req.object.get("params") orelse .null;
+
+        // notifications (no id) never get a response
+        if (id == null) return;
+
+        if (eql(method, "initialize")) {
+            const asked = str(params, "protocolVersion");
+            if (params == .object) if (params.object.get("clientInfo")) |ci| {
+                const n = str(ci, "name");
+                if (n.len > 0) srv.client = try srv.perm.dupe(u8, n);
+            };
+            var ver: []const u8 = default_version;
+            for (known_versions) |v| if (eql(v, asked)) {
+                ver = v;
+            };
+            try begin(out, id.?);
+            try out.print("{{\"protocolVersion\":\"{s}\",\"capabilities\":{{\"tools\":{{\"listChanged\":false}}}}," ++
+                "\"serverInfo\":{{\"name\":\"ztask\",\"version\":\"{s}\"}},\"instructions\":", .{ ver, version });
+            try std.json.Stringify.value(instructions, .{}, out);
+            try out.writeAll("}");
+            return end(out);
+        }
+        if (eql(method, "ping")) {
+            try begin(out, id.?);
+            try out.writeAll("{}");
+            return end(out);
+        }
+        if (eql(method, "tools/list")) {
+            try begin(out, id.?);
+            try out.writeAll("{\"tools\":");
+            try out.writeAll(tools_json_compact);
+            try out.writeAll("}");
+            return end(out);
+        }
+        if (eql(method, "resources/list")) {
+            try begin(out, id.?);
+            try out.writeAll("{\"resources\":[]}");
+            return end(out);
+        }
+        if (eql(method, "prompts/list")) {
+            try begin(out, id.?);
+            try out.writeAll("{\"prompts\":[]}");
+            return end(out);
+        }
+        if (eql(method, "tools/call")) {
+            const name = str(params, "name");
+            const args = if (params == .object) params.object.get("arguments") orelse .null else .null;
+            var text: Io.Writer.Allocating = .init(arena);
+            var is_error = false;
+            srv.callTool(arena, name, args, &text.writer) catch |err| {
+                is_error = true;
+                if (err != error.Reported) text.writer.print("error: {t}\n", .{err}) catch {};
+            };
+            try begin(out, id.?);
+            try out.writeAll("{\"content\":[{\"type\":\"text\",\"text\":");
+            try std.json.Stringify.value(text.written(), .{}, out);
+            try out.print("}}],\"isError\":{}}}", .{is_error});
+            return end(out);
+        }
+        return writeError(out, id.?, -32601, "method not found");
+    }
+
+    fn callTool(srv: *Server, arena: Allocator, name: []const u8, args: std.json.Value, w: *Io.Writer) cmd.Error!void {
+        if (eql(name, "init_tasks")) {
+            return cmd.init(srv.io, arena, srv.home, .{ .board_url = str(args, "board_url"), .user = str(args, "user") }, w);
+        }
+        const project = if (str(args, "project").len > 0) str(args, "project") else srv.project;
+        var app = try cmd.App.open(srv.io, arena, srv.home, srv.profile, project);
+        defer app.close();
+        app.by = srv.client;
+        app.env = srv.env;
+        app.all_projects = boolean(args, "all_projects");
+        try dispatchTool(&app, arena, name, args, w);
+        app.commit();
+    }
+
+    fn dispatchTool(app_ptr: *cmd.App, arena: Allocator, name: []const u8, args: std.json.Value, w: *Io.Writer) cmd.Error!void {
+        const app = app_ptr;
+        const task = str(args, "task");
+        if (eql(name, "list_tasks")) return cmd.list(app, w, .{ .all = boolean(args, "all") });
+        if (eql(name, "filter_tasks")) return cmd.list(app, w, .{
+            .status = str(args, "status"),
+            .priority = str(args, "priority"),
+            .tag = str(args, "tag"),
+            .linked = optBool(args, "linked"),
+            .all = boolean(args, "all"),
+        });
+        if (eql(name, "search_tasks")) return cmd.search(app, w, str(args, "query"), boolean(args, "all"));
+        if (eql(name, "get_task")) return cmd.show(app, w, task);
+        if (eql(name, "now_tasks")) return cmd.now(app, w);
+        if (eql(name, "create_task")) return cmd.create(app, w, .{
+            .title = str(args, "title"),
+            .description = str(args, "description"),
+            .status = str(args, "status"),
+            .priority = str(args, "priority"),
+            .tags = try strings(arena, args, "tags") orelse &.{},
+            .monday_url = str(args, "monday_url"),
+        });
+        if (eql(name, "update_task")) return cmd.update(app, w, task, .{
+            .title = optStr(args, "title"),
+            .description = optStr(args, "description"),
+            .status = optStr(args, "status"),
+            .priority = optStr(args, "priority"),
+            .tags = try strings(arena, args, "tags"),
+            .monday_url = optStr(args, "monday_url"),
+            .note = optStr(args, "note"),
+            .plan = optStr(args, "plan"),
+            .notify = boolean(args, "notify"),
+        });
+        if (eql(name, "scrape_remote")) return cmd.scrape(app, w, .{
+            .task = task,
+            .import = boolean(args, "import"),
+            .url = str(args, "url"),
+            .debug = boolean(args, "debug"),
+        });
+        if (eql(name, "draft_update")) return cmd.draftUpdate(app, w, task);
+        if (eql(name, "task_history")) {
+            const limit = integer(args, "limit") orelse 30;
+            const id = if (task.len > 0) (try cmd.resolve(app, w, task)).id else "";
+            return cmd.history(app, w, id, limit);
+        }
+        return cmd.fail(w, "unknown tool {s}", .{name});
+    }
+};
+
+/// The tool list must be a single line: stdio framing is one JSON message per line.
+const tools_json_compact = blk: {
+    @setEvalBranchQuota(200_000);
+    var buf: [tools_json.len]u8 = undefined;
+    var n: usize = 0;
+    for (tools_json) |c| {
+        if (c == '\n') continue;
+        buf[n] = c;
+        n += 1;
+    }
+    const final = buf[0..n].*;
+    break :blk &final;
+};
+
+fn begin(out: *Io.Writer, id: std.json.Value) !void {
+    try out.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+    try std.json.Stringify.value(id, .{}, out);
+    try out.writeAll(",\"result\":");
+}
+
+fn end(out: *Io.Writer) !void {
+    try out.writeAll("}\n");
+}
+
+fn writeError(out: *Io.Writer, id: std.json.Value, code: i32, msg: []const u8) !void {
+    try out.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+    try std.json.Stringify.value(id, .{}, out);
+    try out.print(",\"error\":{{\"code\":{d},\"message\":", .{code});
+    try std.json.Stringify.value(msg, .{}, out);
+    try out.writeAll("}}\n");
+}
+
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn str(v: std.json.Value, key: []const u8) []const u8 {
+    if (v != .object) return "";
+    const f = v.object.get(key) orelse return "";
+    return switch (f) {
+        .string => |s| s,
+        else => "",
+    };
+}
+
+fn boolean(v: std.json.Value, key: []const u8) bool {
+    if (v != .object) return false;
+    const f = v.object.get(key) orelse return false;
+    return f == .bool and f.bool;
+}
+
+fn optStr(v: std.json.Value, key: []const u8) ?[]const u8 {
+    if (v != .object) return null;
+    const f = v.object.get(key) orelse return null;
+    return switch (f) {
+        .string => |x| x,
+        else => null,
+    };
+}
+
+fn optBool(v: std.json.Value, key: []const u8) ?bool {
+    if (v != .object) return null;
+    const f = v.object.get(key) orelse return null;
+    return if (f == .bool) f.bool else null;
+}
+
+/// Accepts a JSON array of strings or a comma separated string.
+fn strings(arena: Allocator, v: std.json.Value, key: []const u8) !?[]const []const u8 {
+    if (v != .object) return null;
+    const f = v.object.get(key) orelse return null;
+    var out: std.ArrayList([]const u8) = .empty;
+    switch (f) {
+        .array => |arr| for (arr.items) |item| if (item == .string) try out.append(arena, item.string),
+        .string => |x| {
+            var it = std.mem.tokenizeAny(u8, x, ", ");
+            while (it.next()) |t| try out.append(arena, t);
+        },
+        else => return null,
+    }
+    return out.items;
+}
+
+fn integer(v: std.json.Value, key: []const u8) ?usize {
+    if (v != .object) return null;
+    const f = v.object.get(key) orelse return null;
+    return switch (f) {
+        .integer => |i| if (i > 0) @intCast(i) else null,
+        else => null,
+    };
+}

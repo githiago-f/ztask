@@ -1,0 +1,9 @@
+{
+  "name": "ztask",
+  "version": "0.1.0",
+  "description": "Local task manager: keeps you up to date with what the agent plans and is doing now.",
+  "contextFileName": "GEMINI.md",
+  "mcpServers": {
+    "ztask": { "command": "ztask", "args": ["mcp"] }
+  }
+}

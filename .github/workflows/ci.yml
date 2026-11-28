@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build test
+      - run: zig build -Doptimize=ReleaseSafe
+      - name: smoke test (CLI + MCP over stdio)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$PWD/zig-out/bin/ztask"
+          T="$(mktemp -d)"; cd "$T"
+          "$BIN" init --user ci
+          "$BIN" create "ci task" -s in_progress
+          "$BIN" note "it works"
+          "$BIN" now
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
+                        '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            | "$BIN" mcp | tee out.txt
+          grep -q '"create_task"' out.txt
+
+  scraper:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: scraper
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --no-fund --no-audit
+      - run: npx tsc --noEmit

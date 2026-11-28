@@ -1,0 +1,70 @@
+name: release
+
+# Push a tag like v0.2.0 to build and publish Linux and Windows binaries.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v0.2.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-linux-musl,  name: linux-x86_64,   ext: "" }
+          - { target: aarch64-linux-musl, name: linux-aarch64,  ext: "" }
+          - { target: x86_64-windows,     name: windows-x86_64, ext: ".exe" }
+          - { target: aarch64-windows,    name: windows-aarch64, ext: ".exe" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: version
+        id: v
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: build
+        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe -Dversion=${{ steps.v.outputs.version }}
+      - name: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG="ztask-${{ steps.v.outputs.tag }}-${{ matrix.name }}"
+          mkdir -p "dist/$PKG"
+          cp "zig-out/bin/ztask${{ matrix.ext }}" "dist/$PKG/"
+          cp -r README.md LICENSE skills integrations GEMINI.md gemini-extension.json "dist/$PKG/" 2>/dev/null || true
+          cd dist
+          if [ -n "${{ matrix.ext }}" ]; then zip -qr "$PKG.zip" "$PKG"; else tar czf "$PKG.tar.gz" "$PKG"; fi
+          rm -rf "$PKG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: dist/*

@@ -1,0 +1,30 @@
+//! Files embedded in the binary and written out by `ztask init` / `ztask install-skill`.
+//! The sources live in scraper/ and skills/ (wired up as anonymous imports in build.zig).
+pub const scraper_ts = @embedFile("scraper_ts");
+pub const scraper_package_json = @embedFile("scraper_package_json");
+pub const scraper_tsconfig = @embedFile("scraper_tsconfig");
+pub const skill_md = @embedFile("skill_md");
+
+pub const ztask_gitignore =
+    \\# machine-local, never commit
+    \\browser-profile/
+    \\scripts/node_modules/
+    \\snapshots/
+    \\*.tmp
+    \\
+;
+
+pub const ztask_readme =
+    \\# .ztask
+    \\
+    \\Local, git-friendly task tracking for your Monday.com items, managed by `ztask`.
+    \\
+    \\- `config.json`  accounts / teams / profiles: edit with `ztask account|team|profile|config`
+    \\- `state.json`   current task and last sync time
+    \\- `tasks/*.json` one file per task (optionally linked to a Monday item)
+    \\- `log.jsonl`    append-only progress log (one JSON event per line)
+    \\- `scripts/`     Playwright scraper used by `ztask scrape` (read-only)
+    \\
+    \\Commit this folder to keep your progress history in git.
+    \\
+;

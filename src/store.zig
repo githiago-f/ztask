@@ -1,0 +1,303 @@
+//! File-based storage inside the `.ztask/` folder. Everything is plain text so
+//! the folder can be committed to git:
+//!
+//!   .ztask/config.json        accounts / teams / profiles (see config.zig)
+//!   .ztask/state.json         current task per project + last scrape time
+//!   .ztask/tasks/<id>.json    one file per task (optionally linked to a Monday item)
+//!   .ztask/log.jsonl          append-only progress log (one JSON event per line)
+//!   .ztask/scripts/           Playwright scraper (TypeScript, read-only)
+//!   .ztask/snapshots/         raw scraper output (git-ignored)
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+pub const dir_name = ".ztask";
+
+pub const Status = enum { todo, planned, in_progress, blocked, done, cancelled };
+
+pub const Update = struct {
+    id: []const u8 = "",
+    author: []const u8 = "",
+    created_at: []const u8 = "",
+    text: []const u8 = "",
+};
+
+/// Read-only copy of the linked Monday item, refreshed by `ztask scrape`.
+pub const Remote = struct {
+    id: []const u8 = "",
+    url: []const u8 = "",
+    board: []const u8 = "",
+    status: []const u8 = "",
+    description: []const u8 = "",
+    updates: []const Update = &.{},
+    fetched_at: []const u8 = "",
+};
+
+pub const Task = struct {
+    id: []const u8,
+    title: []const u8 = "",
+    description: []const u8 = "",
+    status: Status = .todo,
+    /// low | medium | high | critical (free text accepted)
+    priority: []const u8 = "",
+    tags: []const []const u8 = &.{},
+    created: []const u8 = "",
+    updated: []const u8 = "",
+    /// Project this task belongs to (git root folder name, or --project / ZTASK_PROJECT).
+    project: []const u8 = "",
+    monday: Remote = .{},
+};
+
+pub const Event = struct {
+    ts: []const u8,
+    task: []const u8 = "",
+    /// create | update | status | note | plan | scrape | import
+    kind: []const u8,
+    msg: []const u8 = "",
+    /// who did it: the MCP client name (claude-code, gemini-cli, codex...) or "cli"
+    by: []const u8 = "",
+};
+
+pub const State = struct {
+    /// project -> id of its current (in_progress) task
+    current: std.json.ArrayHashMap([]const u8) = .{},
+    last_scrape: []const u8 = "",
+
+    pub fn currentOf(st: State, project: []const u8) []const u8 {
+        return st.current.map.get(project) orelse "";
+    }
+};
+
+/// Scraper output (see scraper/monday-scrape.ts).
+pub const Snapshot = struct {
+    source: []const u8 = "",
+    user: []const u8 = "",
+    scraped_at: []const u8 = "",
+    items: []const Item = &.{},
+
+    pub const Item = struct {
+        id: []const u8,
+        name: []const u8 = "",
+        url: []const u8 = "",
+        board: []const u8 = "",
+        status: []const u8 = "",
+        description: []const u8 = "",
+        updates: []const Update = &.{},
+    };
+};
+
+const parse_opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+const max_file = Io.Limit.limited(64 * 1024 * 1024);
+
+pub const Store = struct {
+    io: Io,
+    /// Per-operation arena; everything returned by the store lives here.
+    arena: Allocator,
+    /// Absolute path of the `.ztask` directory.
+    root: []const u8,
+    dir: Io.Dir,
+
+    pub fn path(s: Store, sub: []const u8) ![]u8 {
+        return std.fs.path.join(s.arena, &.{ s.root, sub });
+    }
+
+    fn readJson(s: Store, comptime T: type, sub: []const u8) !?T {
+        const bytes = s.dir.readFileAlloc(s.io, sub, s.arena, max_file) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        return try std.json.parseFromSliceLeaky(T, s.arena, bytes, parse_opts);
+    }
+
+    fn writeJson(s: Store, sub: []const u8, value: anytype) !void {
+        const bytes = try std.json.Stringify.valueAlloc(s.arena, value, .{ .whitespace = .indent_2 });
+        const with_nl = try std.mem.concat(s.arena, u8, &.{ bytes, "\n" });
+        // write to a temp file and rename, so a crash never leaves a half-written task
+        const tmp = try std.mem.concat(s.arena, u8, &.{ sub, ".tmp" });
+        try s.dir.writeFile(s.io, .{ .sub_path = tmp, .data = with_nl });
+        try s.dir.rename(tmp, s.dir, sub, s.io);
+    }
+
+    pub fn loadState(s: Store) !State {
+        // an unreadable/old-format state only loses the "current task" pointers
+        return (s.readJson(State, "state.json") catch return .{}) orelse .{};
+    }
+
+    pub fn saveState(s: Store, st: State) !void {
+        try s.writeJson("state.json", st);
+    }
+
+    fn taskFile(s: Store, id: []const u8) ![]u8 {
+        return std.fmt.allocPrint(s.arena, "tasks/{s}.json", .{try safeId(s.arena, id)});
+    }
+
+    pub fn loadTask(s: Store, id: []const u8) !?Task {
+        return s.readJson(Task, try s.taskFile(id));
+    }
+
+    pub fn saveTask(s: Store, t: Task) !void {
+        try s.dir.createDirPath(s.io, "tasks");
+        try s.writeJson(try s.taskFile(t.id), t);
+    }
+
+    /// All tasks, sorted by id for stable output.
+    pub fn loadTasks(s: Store) ![]Task {
+        var list: std.ArrayList(Task) = .empty;
+        var tasks_dir = s.dir.openDir(s.io, "tasks", .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return &.{},
+            else => return err,
+        };
+        defer tasks_dir.close(s.io);
+        var it = tasks_dir.iterate();
+        while (try it.next(s.io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const bytes = try tasks_dir.readFileAlloc(s.io, entry.name, s.arena, max_file);
+            const t = std.json.parseFromSliceLeaky(Task, s.arena, bytes, parse_opts) catch |err| {
+                std.log.warn("skipping unreadable task file tasks/{s}: {t}", .{ entry.name, err });
+                continue;
+            };
+            try list.append(s.arena, t);
+        }
+        std.mem.sort(Task, list.items, {}, struct {
+            fn lt(_: void, a: Task, b: Task) bool {
+                const an = idNumber(a.id);
+                const bn = idNumber(b.id);
+                if (an != bn) return an < bn;
+                return std.mem.lessThan(u8, a.id, b.id);
+            }
+        }.lt);
+        return list.items;
+    }
+
+    pub fn appendEvent(s: Store, ev: Event) !void {
+        const line = try std.json.Stringify.valueAlloc(s.arena, ev, .{});
+        var file = s.dir.openFile(s.io, "log.jsonl", .{ .mode = .write_only }) catch |err| switch (err) {
+            error.FileNotFound => try s.dir.createFile(s.io, "log.jsonl", .{ .truncate = false }),
+            else => return err,
+        };
+        defer file.close(s.io);
+        const len = try file.length(s.io);
+        var buf: [4096]u8 = undefined;
+        var fw = file.writer(s.io, &buf);
+        try fw.seekTo(len);
+        try fw.interface.writeAll(line);
+        try fw.interface.writeByte('\n');
+        try fw.interface.flush();
+    }
+
+    pub fn log(s: Store, task: []const u8, kind: []const u8, msg: []const u8, by: []const u8) !void {
+        try s.appendEvent(.{ .ts = try nowIso(s.io, s.arena), .task = task, .kind = kind, .msg = msg, .by = by });
+    }
+
+    /// Whole log in chronological order. Malformed lines (e.g. from a bad merge) are skipped.
+    pub fn loadEvents(s: Store) ![]Event {
+        const bytes = s.dir.readFileAlloc(s.io, "log.jsonl", s.arena, max_file) catch |err| switch (err) {
+            error.FileNotFound => return &.{},
+            else => return err,
+        };
+        var list: std.ArrayList(Event) = .empty;
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \r\t");
+            if (line.len == 0 or line[0] == '<' or line[0] == '=' or line[0] == '>') continue;
+            const ev = std.json.parseFromSliceLeaky(Event, s.arena, line, parse_opts) catch continue;
+            try list.append(s.arena, ev);
+        }
+        // git merges of log.jsonl may interleave lines; keep the log time-ordered
+        std.mem.sort(Event, list.items, {}, struct {
+            fn lt(_: void, a: Event, b: Event) bool {
+                return std.mem.lessThan(u8, a.ts, b.ts);
+            }
+        }.lt);
+        return list.items;
+    }
+
+    pub fn loadSnapshot(s: Store, file_path: []const u8) !Snapshot {
+        const bytes = try Io.Dir.cwd().readFileAlloc(s.io, file_path, s.arena, max_file);
+        return std.json.parseFromSliceLeaky(Snapshot, s.arena, bytes, parse_opts);
+    }
+};
+
+/// Numeric part of a "T-12" style id (0 if none).
+pub fn idNumber(id: []const u8) u64 {
+    var i: usize = 0;
+    while (i < id.len and !std.ascii.isDigit(id[i])) i += 1;
+    var j = i;
+    while (j < id.len and std.ascii.isDigit(id[j])) j += 1;
+    return std.fmt.parseInt(u64, id[i..j], 10) catch 0;
+}
+
+/// Ids are derived from existing files (not a counter) so branches merge cleanly.
+pub fn nextId(gpa: Allocator, tasks: []const Task) ![]u8 {
+    var max: u64 = 0;
+    for (tasks) |t| max = @max(max, idNumber(t.id));
+    return std.fmt.allocPrint(gpa, "T-{d}", .{max + 1});
+}
+
+/// Restrict ids to filename-safe characters.
+pub fn safeId(gpa: Allocator, id: []const u8) ![]u8 {
+    const out = try gpa.dupe(u8, id);
+    for (out) |*c| {
+        if (!(std.ascii.isAlphanumeric(c.*) or c.* == '-' or c.* == '_')) c.* = '_';
+    }
+    return out;
+}
+
+pub fn nowIso(io: Io, gpa: Allocator) ![]u8 {
+    const secs: u64 = @intCast(@max(0, Io.Clock.real.now(io).toSeconds()));
+    return formatIso(gpa, secs);
+}
+
+pub fn formatIso(gpa: Allocator, secs: u64) ![]u8 {
+    const es: std.time.epoch.EpochSeconds = .{ .secs = secs };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.allocPrint(gpa, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        yd.year,                  md.month.numeric(),         @as(u32, md.day_index) + 1,
+        ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+    });
+}
+
+/// The global store: ZTASK_HOME, else ~/.ztask (%USERPROFILE%\\.ztask on Windows).
+pub fn homeDir(arena: Allocator, env: *const std.process.Environ.Map, override: []const u8, cwd: []const u8) ![]const u8 {
+    if (override.len > 0) return std.fs.path.resolve(arena, &.{ cwd, override });
+    if (env.get("ZTASK_HOME")) |h| if (h.len > 0) return std.fs.path.resolve(arena, &.{ cwd, h });
+    const user_home = env.get("HOME") orelse env.get("USERPROFILE") orelse return error.NoHomeDirectory;
+    return std.fs.path.join(arena, &.{ user_home, dir_name });
+}
+
+/// Project name for `dir`: the folder holding the nearest `.git`, else `dir`'s own name.
+pub fn detectProject(io: Io, arena: Allocator, dir: []const u8) ![]const u8 {
+    var cur: ?[]const u8 = dir;
+    while (cur) |d| : (cur = std.fs.path.dirname(d)) {
+        const git = try std.fs.path.join(arena, &.{ d, ".git" });
+        if (Io.Dir.cwd().access(io, git, .{})) |_| return std.fs.path.basename(d) else |_| {}
+    }
+    const base = std.fs.path.basename(dir);
+    return if (base.len > 0) base else "default";
+}
+
+/// Walk up from `start` looking for a `.ztask` directory. Returns its absolute path.
+pub fn find(io: Io, gpa: Allocator, start: []const u8) !?[]u8 {
+    var cur: ?[]const u8 = start;
+    while (cur) |d| : (cur = std.fs.path.dirname(d)) {
+        const candidate = try std.fs.path.join(gpa, &.{ d, dir_name });
+        if (Io.Dir.cwd().access(io, candidate, .{})) |_| {
+            return candidate;
+        } else |_| {}
+    }
+    return null;
+}
+
+test "formatIso" {
+    const s = try formatIso(std.testing.allocator, 1_764_270_000);
+    defer std.testing.allocator.free(s);
+    try std.testing.expectEqualStrings("2025-11-27T19:00:00Z", s);
+}
+
+test "safeId" {
+    const s = try safeId(std.testing.allocator, "12/../ab c");
+    defer std.testing.allocator.free(s);
+    try std.testing.expectEqualStrings("12____ab_c", s);
+}

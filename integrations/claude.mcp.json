@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "ztask": { "type": "stdio", "command": "ztask", "args": ["mcp"] }
+  }
+}

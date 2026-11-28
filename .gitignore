@@ -1,0 +1,6 @@
+zig-out/
+.zig-cache/
+scraper/node_modules/
+dist/
+.ztask/
+.mcp.json
