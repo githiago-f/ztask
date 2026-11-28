@@ -40,6 +40,36 @@ Moving from the old per-repo layout: run `ztask migrate` (or `ztask migrate <pat
 inside the repo. Its tasks and log are imported into the store under that repo's project, and
 the old folder is left as is.
 
+## Install
+
+**Linux** (Arch and any other distro, x86_64 or aarch64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/githiago-f/ztask/main/install.sh | bash
+```
+
+- **Arch Linux** (and derivatives with `makepkg`): it downloads the release's `PKGBUILD` and
+  installs the `ztask-bin` package with `makepkg -si`. Run it as your normal user; pacman asks for
+  sudo. Remove it with `sudo pacman -R ztask-bin`.
+- **Other distros**: it downloads the static binary, checks it against `SHA256SUMS.txt`, and
+  installs it to `~/.local/bin/ztask` (`/usr/local/bin` as root, or set `PREFIX=/opt/ztask`).
+
+A specific version: `curl -fsSL .../install.sh | bash -s -- v0.1.0`. To read the script before
+running it, see [`install.sh`](install.sh).
+
+Prefer doing it by hand on Arch:
+
+```sh
+mkdir ztask && cd ztask
+curl -fsSLO https://github.com/githiago-f/ztask/releases/latest/download/PKGBUILD
+makepkg -si
+```
+
+**Windows**: download `ztask-<version>-windows-x86_64.exe` from the
+[latest release](https://github.com/githiago-f/ztask/releases/latest), rename it to `ztask.exe`
+and put it in a folder on your `PATH`. The `.zip` has the same binary plus the skills and
+integration files.
+
 ## Quick start
 
 ```sh
