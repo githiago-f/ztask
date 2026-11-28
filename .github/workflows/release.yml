@@ -1,20 +1,67 @@
 name: release
 
-# Push a tag like v0.2.0 to build and publish Linux and Windows binaries.
+# Two ways to release:
+#   - Actions > release > Run workflow, version "1.2.3" (recommended): sets that version in
+#     build.zig.zon and the plugin/extension manifests, commits it to main, tags v1.2.3 and
+#     builds from that tag.
+#   - Push a tag like v1.2.3: builds from the tag, and commits the version bump to main
+#     afterwards so plugin marketplaces see the new version.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Tag to release (e.g. v0.2.0)"
+      version:
+        description: "Version to release (e.g. 1.2.3)"
         required: true
 
 permissions:
   contents: write
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ needs.version.outputs.tag }}
+      version: ${{ needs.version.outputs.version }}
+      ref: ${{ steps.bump.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: version
+        id: v
+        shell: bash
+        run: |
+          IN="${{ github.event.inputs.version || github.ref_name }}"
+          V="${IN#v}"
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: set version, commit to main, tag
+        id: bump
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.version.outputs.tag }}"
+          scripts/set-version.sh "${{ needs.version.outputs.version }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet; then
+            git commit -am "release: $TAG"
+            git push origin HEAD:main
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+              echo "::error::tag $TAG already exists"; exit 1
+            fi
+            git tag -a "$TAG" -m "ztask $TAG"
+            git push origin "$TAG"
+          fi
+          echo "ref=$TAG" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -25,23 +72,18 @@ jobs:
           - { target: aarch64-windows,    name: windows-aarch64, ext: ".exe" }
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - name: version
-        id: v
-        shell: bash
-        run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - name: build
-        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe -Dversion=${{ steps.v.outputs.version }}
+        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe -Dversion=${{ needs.version.outputs.version }}
       - name: package
         shell: bash
         run: |
           set -euo pipefail
-          PKG="ztask-${{ steps.v.outputs.tag }}-${{ matrix.name }}"
+          PKG="ztask-${{ needs.version.outputs.tag }}-${{ matrix.name }}"
           mkdir -p "dist/$PKG"
           cp "zig-out/bin/ztask${{ matrix.ext }}" "dist/$PKG/"
           cp -r README.md LICENSE skills integrations GEMINI.md gemini-extension.json "dist/$PKG/" 2>/dev/null || true
@@ -49,19 +91,20 @@ jobs:
           if [ -n "${{ matrix.ext }}" ]; then zip -qr "$PKG.zip" "$PKG"; else tar czf "$PKG.tar.gz" "$PKG"; fi
           rm -rf "$PKG"
           # ready-to-run Windows executable alongside the zip
-          if [ -n "${{ matrix.ext }}" ]; then cp "../zig-out/bin/ztask.exe" "ztask-${{ steps.v.outputs.tag }}-${{ matrix.name }}.exe"; fi
+          if [ -n "${{ matrix.ext }}" ]; then cp "../zig-out/bin/ztask.exe" "ztask-${{ needs.version.outputs.tag }}-${{ matrix.name }}.exe"; fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
           path: dist/*
 
   publish:
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           path: src
+          ref: ${{ needs.version.outputs.ref }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -70,7 +113,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${{ needs.version.outputs.tag }}"
           V="${TAG#v}"
           X=$(sha256sum "dist/ztask-$TAG-linux-x86_64.tar.gz" | cut -d' ' -f1)
           A=$(sha256sum "dist/ztask-$TAG-linux-aarch64.tar.gz" | cut -d' ' -f1)
@@ -81,6 +124,6 @@ jobs:
         run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.version.outputs.tag }}
           generate_release_notes: true
           files: dist/*

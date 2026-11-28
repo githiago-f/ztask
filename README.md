@@ -308,11 +308,23 @@ Start the server elsewhere than the project folder? Pass `--dir <folder>` or `--
 
 ## Releases
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`. It cross-compiles Linux
-(x86_64/aarch64, static musl) and Windows (x86_64/aarch64) builds with Zig and
-publishes them with SHA256 checksums to a GitHub release.
+Start a release from GitHub: **Actions > release > Run workflow**, version `1.2.3`, or from a shell:
 
-Requires Zig 0.17.1.
+```sh
+gh workflow run release.yml -f version=1.2.3
+```
+
+The workflow (`.github/workflows/release.yml`) runs `scripts/set-version.sh`, which writes the
+version into `build.zig.zon`, `gemini-extension.json`, `.claude-plugin/plugin.json` and
+`.codex-plugin/plugin.json`. It commits that to `main` (so plugin marketplaces see the new version)
+and tags `v1.2.3`. Then it cross-compiles Linux (x86_64/aarch64, static musl) and Windows
+(x86_64/aarch64) builds with Zig and publishes a GitHub release with the archives, the Windows
+`.exe` files, an Arch `PKGBUILD` and SHA256 checksums.
+
+Pushing a `v*` tag yourself also works: it builds from that tag and commits the version bump to
+`main` afterwards.
+
+Building from source requires Zig 0.17.1.
 
 ## License
 
