@@ -12,6 +12,7 @@ pub const ztask_gitignore =
     \\browser-profile/
     \\scripts/node_modules/
     \\snapshots/
+    \\run/
     \\*.tmp
     \\
 ;
@@ -25,6 +26,7 @@ pub const ztask_readme =
     \\- `state.json`   current task and last sync time
     \\- `tasks/*.json` one file per task (optionally linked to a Monday item)
     \\- `log.jsonl`    append-only progress log (one JSON event per line)
+    \\- `schedules/`   scheduled jobs (`ztask schedule`); `run/` holds this machine's tick state
     \\- `checkpoints/` handoffs between agents (`ztask checkpoint`, `ztask resume`)
     \\- `scripts/`     Playwright scraper used by `ztask scrape` (read-only)
     \\

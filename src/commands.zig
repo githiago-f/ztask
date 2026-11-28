@@ -59,13 +59,13 @@ pub const App = struct {
         app.st.dir.close(app.io);
     }
 
-    fn log(app: *App, task: []const u8, kind: []const u8, msg: []const u8) !void {
+    pub fn log(app: *App, task: []const u8, kind: []const u8, msg: []const u8) !void {
         try app.st.log(task, kind, msg, app.by);
         if (task.len > 0) try app.touched.append(app.arena, task);
         try app.changes.append(app.arena, try std.fmt.allocPrint(app.arena, "{s}{s}{s}: {s}", .{ task, if (task.len > 0) " " else "", kind, msg }));
     }
 
-    fn inScope(app: *const App, t: Task) bool {
+    pub fn inScope(app: *const App, t: Task) bool {
         return app.all_projects or std.mem.eql(u8, t.project, app.project);
     }
 
@@ -117,6 +117,7 @@ pub fn ensureHome(io: Io, arena: Allocator, root: []const u8) !void {
     defer dir.close(io);
     for ([_][]const u8{ "tasks", "scripts", "scripts/selectors", "snapshots" }) |d| try dir.createDirPath(io, d);
     try writeIfMissing(io, dir, ".gitignore", assets.ztask_gitignore, false);
+    try ignoreLine(io, arena, dir, "run/");
     try writeIfMissing(io, dir, "README.md", assets.ztask_readme, false);
     try writeIfMissing(io, dir, "log.jsonl", "", false);
     // scripts follow this binary's version
@@ -134,6 +135,15 @@ pub fn ensureHome(io: Io, arena: Allocator, root: []const u8) !void {
                 _ = runGit(io, root, &.{ "-c", "user.name=ztask", "-c", "user.email=ztask@localhost", "commit", "-q", "--no-verify", "-m", "ztask: initialise store" });
         }
     }
+}
+
+/// Add `line` to an existing store's .gitignore (stores made by older versions).
+fn ignoreLine(io: Io, arena: Allocator, dir: Io.Dir, line: []const u8) !void {
+    const old = dir.readFileAlloc(io, ".gitignore", arena, .limited(1 << 20)) catch return;
+    var it = std.mem.tokenizeAny(u8, old, "\r\n");
+    while (it.next()) |l| if (std.mem.eql(u8, std.mem.trim(u8, l, " "), line)) return;
+    const sep = if (old.len > 0 and old[old.len - 1] != '\n') "\n" else "";
+    try dir.writeFile(io, .{ .sub_path = ".gitignore", .data = try std.mem.concat(arena, u8, &.{ old, sep, line, "\n" }) });
 }
 
 fn writeIfChanged(io: Io, arena: Allocator, dir: Io.Dir, sub: []const u8, data: []const u8) !void {
@@ -242,7 +252,7 @@ fn exeName(comptime base: []const u8) []const u8 {
     return if (builtin.os.tag == .windows) base ++ ".cmd" else base;
 }
 
-fn runChild(app: *App, w: *Io.Writer, argv: []const []const u8, cwd_path: []const u8) Error!void {
+pub fn runChild(app: *App, w: *Io.Writer, argv: []const []const u8, cwd_path: []const u8) Error!void {
     // Child stdout must never reach our stdout (it is the MCP channel); send it to stderr.
     var child = std.process.spawn(app.io, .{
         .argv = argv,
@@ -550,7 +560,7 @@ pub fn notifierSet(app: *App, w: *Io.Writer, name: []const u8, o: NotifierOption
         var arr = std.json.Array.init(app.arena);
         for (evs) |ev| {
             if (std.meta.stringToEnum(notify.Event, ev) == null)
-                return fail(w, "unknown event \"{s}\" (started|done|blocked|cancelled|attention|unfinished)", .{ev});
+                return fail(w, "unknown event \"{s}\" (started|done|blocked|cancelled|attention|unfinished|schedule|missed|handoff)", .{ev});
             try arr.append(.{ .string = ev });
         }
         try e.object.put(app.arena, "events", .{ .array = arr });

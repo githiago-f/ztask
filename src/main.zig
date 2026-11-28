@@ -5,6 +5,8 @@ const store = @import("store.zig");
 const cmd = @import("commands.zig");
 const mcp = @import("mcp.zig");
 const cfgcmd = @import("cfgcmd.zig");
+const schedcmd = @import("schedcmd.zig");
+const handoffcmd = @import("handoffcmd.zig");
 
 pub const version = @import("build_options").version;
 
@@ -43,6 +45,21 @@ const usage =
     \\                                   push open in_progress/blocked work to your notifiers
     \\                                   (once per task until it moves; for cron / agent hooks)
     \\
+    \\Schedules  (a systemd user timer ticks every minute + at boot; runs missed while the machine
+    \\            was off are made up once and reported)
+    \\  schedule add <name> --at "<when>" (--digest | --run "<shell command>") [--dir <folder>]
+    \\               [--once] [--no-catch-up] [--replace]
+    \\                                   <when>: "09:00", "daily|weekdays|weekends|mon,wed 09:00",
+    \\                                   "2026-12-01 09:00" (once), @hourly/@daily/@weekly, 5-field cron
+    \\  schedule list | rm <name> | enable <name> | disable <name> | run <name>
+    \\  schedule install [--uninstall] [--dry-run]   set up the timer (once)
+    \\  schedule tick [--dry-run]        what the timer runs
+    \\
+    \\Handoffs for managers   (pushed to you when you are back at work, ready to forward)
+    \\  manager add [-t <task>] --to <name> --intro <opening> [--why ..] [--how "step; step"]
+    \\              [--outcome ..] [--text <whole message>]
+    \\  manager list [--all] | show <id> | send [<id>] | rm <id>
+    \\
     \\Monday (read-only)
     \\  setup                            npm install + Playwright browser, once
     \\  scrape [<task>] [--import] [--url <board>] [--debug]
@@ -65,7 +82,8 @@ const usage =
     \\  notify add|set <name> --type ntfy     --url https://ntfy.sh/<topic> [--token-env VAR]
     \\  notify add|set <name> --type telegram --token-env VAR --chat <chat id>
     \\  notify add|set <name> --type slack    --webhook-env VAR
-    \\                  [--events started,done,blocked,cancelled,attention,unfinished] [--enabled true|false]
+    \\                  [--events started,done,blocked,cancelled,attention,unfinished,
+    \\                           schedule,missed,handoff] [--enabled true|false]
     \\  notify list | rm <name> | test [<name>]
     \\                                   secrets stay in env vars; config stores only their names
     \\
@@ -92,6 +110,7 @@ const Args = struct {
         "--mode",  "--cdp-url", "--channel", "--browser-dir", "--headless", "--selectors",
         "--type",  "--url-env", "--chat", "--webhook-env", "--events", "--enabled",
         "--summary", "--next", "--files", "--stale",
+        "--at",    "--run", "--to", "--intro", "--why", "--how", "--outcome", "--text",
     };
 
     fn parse(arena: Allocator, raw: []const []const u8) !Args {
@@ -362,6 +381,48 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
             .auto_checkpoint = !args.flag("--no-checkpoint"),
         });
     }
+    if (C.is(command, &.{ "schedule", "schedules", "cron" })) {
+        const sub = if (args.pos(0).len > 0) args.pos(0) else "list";
+        const name = args.pos(1);
+        if (C.is(sub, &.{ "list", "ls" })) return schedcmd.list(app, w);
+        if (C.is(sub, &.{ "add", "set" })) return schedcmd.add(app, w, name, .{
+            .when = args.get(&.{"--at"}),
+            .command = args.get(&.{"--run"}),
+            .digest = args.flag("--digest"),
+            .dir = if (args.opt(&.{"--dir"}) != null) ctx.project_dir else "",
+            .project = args.get(&.{"--project"}),
+            .once = args.flag("--once"),
+            .catch_up = !args.flag("--no-catch-up"),
+            .replace = args.flag("--replace") or std.mem.eql(u8, sub, "set"),
+        });
+        if (C.is(sub, &.{ "rm", "remove" })) return schedcmd.remove(app, w, name);
+        if (C.is(sub, &.{"enable"})) return schedcmd.setEnabled(app, w, name, true);
+        if (C.is(sub, &.{"disable"})) return schedcmd.setEnabled(app, w, name, false);
+        if (C.is(sub, &.{"run"})) return schedcmd.runNow(app, w, name);
+        if (C.is(sub, &.{"tick"})) return schedcmd.tick(app, w, .{ .dry_run = args.flag("--dry-run") });
+        if (C.is(sub, &.{"install"})) return schedcmd.install(app, w, .{ .uninstall = args.flag("--uninstall"), .dry_run = args.flag("--dry-run") });
+        return cmd.fail(w, "usage: ztask schedule <add|list|rm|enable|disable|run|tick|install> [name] [options] (see `ztask help`)", .{});
+    }
+    if (C.is(command, &.{ "manager", "managers", "mgr" })) {
+        const sub = if (args.pos(0).len > 0) args.pos(0) else "list";
+        if (C.is(sub, &.{ "list", "ls" })) return handoffcmd.list(app, w, args.flag("--all"));
+        if (C.is(sub, &.{ "add", "new" })) return handoffcmd.add(app, w, .{
+            .task = task,
+            .to = args.get(&.{"--to"}),
+            .intro = args.get(&.{"--intro"}),
+            .why = args.get(&.{"--why"}),
+            .how = try handoffcmd.splitSteps(arena, args.get(&.{"--how"})),
+            .outcome = args.get(&.{"--outcome"}),
+            .text = args.get(&.{"--text"}),
+        });
+        if (C.is(sub, &.{"show"})) return handoffcmd.show(app, w, args.pos(1));
+        if (C.is(sub, &.{ "rm", "remove" })) return handoffcmd.remove(app, w, args.pos(1));
+        if (C.is(sub, &.{"send"})) {
+            _ = try handoffcmd.send(app, w, args.pos(1), "sent by hand");
+            return;
+        }
+        return cmd.fail(w, "usage: ztask manager <add|list|show|send|rm> [id] [options] (see `ztask help`)", .{});
+    }
     if (C.is(command, &.{ "account", "team", "profile" })) return manage(app, w, arena, command, args);
     if (C.is(command, &.{"config"})) {
         const sub = args.pos(0);
@@ -480,4 +541,7 @@ test {
     _ = mcp;
     _ = @import("config.zig");
     _ = @import("notify.zig");
+    _ = @import("schedule.zig");
+    _ = schedcmd;
+    _ = handoffcmd;
 }

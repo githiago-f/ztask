@@ -7,7 +7,7 @@
 //!     "team":  { "type": "slack",    "webhook_env": "ZTASK_SLACK_WEBHOOK" }
 //!   }
 //!
-//! Optional on every entry: "events": ["started","done","blocked","cancelled","attention","unfinished"]
+//! Optional on every entry: "events": ["started","done","blocked","cancelled","attention","unfinished","schedule","missed","handoff"]
 //! (default: all but cancelled) and "enabled": false.
 //! Secrets (bot tokens, webhook URLs, ntfy access tokens) are never stored in
 //! the config, only the name of the environment variable that holds them;
@@ -19,6 +19,9 @@
 //! for "the user has to do or decide something".
 //! `unfinished`: work was left open: an agent session ended with tasks still
 //! in progress, or `ztask remind` found stale in-progress/blocked tasks.
+//! `schedule`: a scheduled job ran (the pending-task digest, a command's result).
+//! `missed`: scheduled runs came due while the machine was off.
+//! `handoff`: a handoff for a manager, pushed to you when you are back at work.
 //!
 //! Every adapter only turns a `Message` into an HTTP `Request`; one shared
 //! sender delivers them concurrently with a timeout. A failing notifier never
@@ -42,8 +45,14 @@ pub const Event = enum {
     attention,
     /// a session ended (or `ztask remind` ran) with work still open
     unfinished,
+    /// a scheduled job ran (`ztask schedule`)
+    schedule,
+    /// scheduled runs came due while the machine was off
+    missed,
+    /// a handoff for a manager, ready to forward (`ztask manager`)
+    handoff,
 
-    pub const default_set = [_]Event{ .started, .done, .blocked, .attention, .unfinished };
+    pub const default_set = [_]Event{ .started, .done, .blocked, .attention, .unfinished, .schedule, .missed, .handoff };
 
     /// The event a status change raises, or null when it is minor.
     pub fn fromStatus(new: Status) ?Event {
@@ -64,6 +73,9 @@ pub const Event = enum {
             .cancelled => "cancelled",
             .attention => "needs you",
             .unfinished => "unfinished",
+            .schedule => "ran",
+            .missed => "missed",
+            .handoff => "handoff",
         };
     }
 
@@ -75,6 +87,9 @@ pub const Event = enum {
             .cancelled => "\u{2716}\u{FE0F}",
             .attention => "\u{1F440}",
             .unfinished => "\u{23F8}\u{FE0F}",
+            .schedule => "\u{23F0}",
+            .missed => "\u{26A0}\u{FE0F}",
+            .handoff => "\u{1F4E8}",
         };
     }
 
@@ -87,13 +102,16 @@ pub const Event = enum {
             .cancelled => "heavy_multiplication_x",
             .attention => "eyes",
             .unfinished => "pause_button",
+            .schedule => "alarm_clock",
+            .missed => "warning",
+            .handoff => "incoming_envelope",
         };
     }
 
     /// 1..5, 3 = default.
     fn urgency(e: Event) u8 {
         return switch (e) {
-            .blocked, .attention, .unfinished => 4,
+            .blocked, .attention, .unfinished, .missed => 4,
             .cancelled => 2,
             else => 3,
         };
@@ -109,9 +127,12 @@ pub const Message = struct {
     /// the note that came with the change (block reason, what to decide, ...)
     note: []const u8 = "",
     by: []const u8 = "",
+    /// replaces the "<task> <verb> · <project>" headline (messages not about one task)
+    title: []const u8 = "",
 
     /// "T-14 BLOCKED · notes-mcp" (ASCII-safe, no emoji)
     pub fn headline(m: Message, arena: Allocator) ![]const u8 {
+        if (m.title.len > 0) return m.title;
         return std.fmt.allocPrint(arena, "{s} {s} · {s}", .{ m.task_id, m.event.verb(), m.project });
     }
 

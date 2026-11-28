@@ -22,6 +22,9 @@ repository** and commits after every change, e.g. `[notes-mcp] T-3 status: todo 
   tasks/T-1.json     one file per task: fields, project, read-only "monday" section
   log.jsonl          append-only log: create/status/note/plan/scrape… with who did it
   checkpoints/       handoffs: CP-1.json, … (see Handoffs below)
+  schedules/         scheduled jobs: <name>.json (see Schedules)
+  handoffs/          handoffs for managers: H-1.json, …
+  run/               this machine's schedule state and job logs (git-ignored)
   scripts/           Playwright scraper
   snapshots/         raw scraper output        (git-ignored)
   browser-profile/   scraper's browser logins (git-ignored)
@@ -152,9 +155,9 @@ ztask notify set phone --enabled false
 ztask notify rm team
 ```
 
-`--events` picks from `started,done,blocked,cancelled,attention,unfinished` (default: all but
-`cancelled`). A notifier created with an explicit `--events` list from before `unfinished`
-existed does not get it until you add it. Step-by-step Slack setup: [integrations/slack/README.md](integrations/slack/README.md).
+`--events` picks from `started,done,blocked,cancelled,attention,unfinished,schedule,missed,handoff`
+(default: all but `cancelled`). A notifier created with an explicit `--events` list does not get
+events added later (`unfinished`, `schedule`, `missed`, `handoff`) until you add them. Step-by-step Slack setup: [integrations/slack/README.md](integrations/slack/README.md).
 Notifiers are sent to in parallel and time out after 8 s. A failure prints a
 warning and never fails the task update.
 
@@ -198,6 +201,63 @@ Codex or Gemini and the other way round. `ztask now` and `ztask show` show each 
 checkpoint. Checkpoints live in `checkpoints/CP-<n>.json` in the store and are committed like
 everything else.
 
+## Schedules (works across WSL restarts)
+
+`ztask schedule` runs jobs at set local times: the pending-task digest (only the titles), or any
+shell command. Nothing stays resident. A systemd user timer runs `ztask schedule tick` every
+minute and about 20 s after boot, and each tick works out what came due since the job last ran.
+When the machine (or WSL) was off, a missed job is **made up once** when it is back, and you
+get a `missed` notification listing every run that was lost.
+
+```sh
+ztask schedule add digest --at "daily 09:00" --digest          # pending task titles, every day
+ztask schedule add pr --at "mon 09:00" --dir ~/projects/api \
+  --run './scripts/open-weekly-pr.sh'                          # e.g. gh pr create ...
+ztask schedule add call --at "2026-12-01 14:00" --run 'echo prepare the call'   # one-off
+ztask schedule install       # write + enable the systemd user timer (once)
+ztask schedule list          # next/last run, time zone, whether the timer is installed
+ztask schedule run pr        # run it now, by hand
+ztask schedule disable|enable|rm pr
+```
+
+`--at` takes `HH:MM`, `daily|weekdays|weekends|mon,wed,fri HH:MM`, `YYYY-MM-DD HH:MM` (once),
+`@hourly`/`@daily`/`@weekly`/`@monthly`, or a 5-field cron line. Times are local: `config set
+timezone <IANA name>` overrides `$TZ` / `/etc/localtime`. `--no-catch-up` only reports a missed
+run instead of making it up, and `--once` removes the job after it runs. Commands run with
+`sh -c` in `--dir` (default: the current folder). Their output goes to
+`<store>/run/logs/<name>.log`, and its last lines are sent with the result. They also get
+`ZTASK_SCHEDULE_DUE`, `ZTASK_SCHEDULE_LATE` (`1` when made up) and `ZTASK_SCHEDULE_MISSED`.
+
+The timer runs without your shell environment. Put secrets that notifiers or jobs read from env
+vars in `~/.config/ztask/env` (`KEY=value` lines). `install` copies your current `PATH` into
+the unit, so rerun it after you install new tools. Logs: `journalctl --user -u ztask-schedule`.
+On WSL, systemd must be on (`[boot] systemd=true` in `/etc/wsl.conf`). Without systemd, `install`
+prints the crontab lines to use instead. Jobs live in `schedules/` in the store. Tick state is
+per machine (`run/`, git-ignored).
+
+## Handoffs for managers
+
+A manager handoff is the message you forward to your manager about a task: a proposal, or
+where work stands. You or an agent write it, ztask keeps it, and **when you are back at work**
+it pushes it to you, ready to copy. "Back" is the first tick after the machine was away for
+30 minutes or more, or the first tick of the day from `handoff_at` (default `09:00`) on.
+
+```sh
+ztask manager add -t T-12 --to Samuel \
+  --intro 'queria propor uma tarefa que saiu da call "ARRUMEM O BANCO": criar um contrato validado entre os eventos da fila SQS e o manager-v2.' \
+  --why 'hoje o manager aceita qualquer mensagem das concessionárias sem conferir o formato. ...' \
+  --how 'Um schema (zod) para cada tipo de evento; A validação fica na entrada da fila; ...' \
+  --outcome 'erros de formato aparecem na hora e com a origem identificada.'
+ztask manager list [--all]   # pending (and sent) handoffs
+ztask manager show H-1       # the text as Samuel will read it
+ztask manager send [H-1]     # push now instead of waiting
+```
+
+It is rendered as `<to>, <intro>`, then `Por que importa: …`, then `Como pretendemos fazer:`
+with the `--how` steps numbered (separate them with `;` or newlines), then `Resultado esperado:
+…`. `--text` stores a message you wrote whole. `config set handoff_labels.why "Why it matters"`
+(and `.how`, `.outcome`) changes the labels. Agents use the `manager_handoff` tool.
+
 ## Commands and MCP tools
 
 | MCP tool        | CLI                                  | What it does |
@@ -216,6 +276,13 @@ everything else.
 | `resume_task`   | `resume [<task>]`                    | read the latest handoff and what happened since |
 | `list_checkpoints` | `checkpoints [<task>]`            | list handoffs |
 | -               | `remind [--stale 2h] [--force] [--dry-run] [--no-checkpoint]` | push open work to your notifiers |
+| `add_schedule`  | `schedule add <name> --at "<when>" (--digest \| --run "<cmd>") [--dir] [--once] [--no-catch-up]` | run a job at set times, made up after downtime |
+| `list_schedules` | `schedule list`                     | jobs, next/last run, timer status |
+| `remove_schedule` | `schedule rm <name>`               | delete a job |
+| -               | `schedule run\|enable\|disable <name>`, `schedule tick [--dry-run]`, `schedule install [--uninstall]` | run by hand, the timer's tick, set up the timer |
+| `manager_handoff` | `manager add [-t <task>] --to <name> --intro .. --why .. --how "a; b" --outcome .. [--text ..]` | save a handoff for your manager |
+| `list_handoffs` | `manager list [--all]`, `manager show <id>` | pending handoffs, one's text |
+| -               | `manager send [<id>]`, `manager rm <id>` | push now, delete |
 | `init_tasks`    | `init`                               | create `.ztask/` |
 
 Statuses: `todo`, `planned`, `in_progress` (sets the current task), `blocked`, `done`, `cancelled`.

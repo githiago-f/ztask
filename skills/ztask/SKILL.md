@@ -54,6 +54,33 @@ how to take off from there. ztask adds the git branch, commit and uncommitted fi
   note and plan and pushes an `unfinished` notification to the user. A checkpoint you write
   yourself is always better than the automatic one.
 
+## Handoffs for managers
+
+When the user asks for a handoff, proposal or status update for their manager, save it with
+`manager_handoff` (`ztask manager add --to <name> --intro .. --why .. --how "step; step" --outcome ..`).
+ztask pushes it to the user when they are back at work (after the machine was off, or at the
+start of the day), ready to forward. Write it in the user's language, plainly, for someone
+without your context, with one concrete example in `why`. The fields render as:
+
+```
+<to>, <intro: what you propose or report, and where it came from>
+
+Por que importa: <why: the problem today, with a real example>
+
+Como pretendemos fazer:
+1. <how, one step per item>
+
+Resultado esperado: <outcome>
+```
+
+## Schedules
+
+`add_schedule` (`ztask schedule add <name> --at "<when>" --digest | --run "<command>"`) runs the
+pending-task digest or a shell command at set local times: `"daily 09:00"`, `"weekdays 18:30"`,
+`"mon 09:00"`, `"2026-12-01 09:00"` (once), or 5-field cron. A run missed while the machine was
+off is made up once when it is back, and the user is told what was missed. `list_schedules` shows
+them and whether the timer is installed (`ztask schedule install`, done by the user).
+
 ## Monday (read-only)
 
 - Tasks can be linked to a Monday item with `monday_url` (`.../pulses/<id>`).

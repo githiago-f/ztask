@@ -6,6 +6,9 @@
 //!   .ztask/tasks/<id>.json    one file per task (optionally linked to a Monday item)
 //!   .ztask/log.jsonl          append-only progress log (one JSON event per line)
 //!   .ztask/checkpoints/<id>.json  handoffs: where a task stands and how to take off from there
+//!   .ztask/schedules/<name>.json  scheduled jobs (`ztask schedule`)
+//!   .ztask/handoffs/H-<n>.json  handoffs for a manager, sent to you when you are back (`ztask manager`)
+//!   .ztask/run/               machine-local runtime state: schedule ticks, job output (git-ignored)
 //!   .ztask/scripts/           Playwright scraper (TypeScript, read-only)
 //!   .ztask/snapshots/         raw scraper output (git-ignored)
 const std = @import("std");
@@ -101,6 +104,68 @@ pub const Checkpoint = struct {
     git: Git = .{},
     /// written by ztask itself (session ended with the task still open)
     auto: bool = false,
+};
+
+/// A scheduled job (`ztask schedule add`), run by `ztask schedule tick`.
+pub const Job = struct {
+    name: []const u8,
+    /// when-spec as given: "daily 09:00", "mon 09:00", "2026-12-01 09:00", 5-field cron
+    when: []const u8,
+    /// digest (pending task titles) | run (a shell command)
+    kind: []const u8 = "run",
+    command: []const u8 = "",
+    /// folder the command runs in
+    dir: []const u8 = "",
+    /// digest: only this project ("" = every project)
+    project: []const u8 = "",
+    /// delete the job after its first run
+    once: bool = false,
+    /// a run missed while the machine was off is made up (once) when it is back;
+    /// false = only report it
+    catch_up: bool = true,
+    enabled: bool = true,
+    created: []const u8 = "",
+    by: []const u8 = "",
+};
+
+/// A handoff for a manager: the message you forward to them, kept until you are
+/// back at work and then pushed to you (`ztask manager`).
+pub const Handoff = struct {
+    id: []const u8,
+    /// task it is about ("" = none)
+    task: []const u8 = "",
+    project: []const u8 = "",
+    /// who it is for, e.g. "Samuel"
+    to: []const u8 = "",
+    /// opening line after the name: what you propose / report and where it came from
+    intro: []const u8 = "",
+    why: []const u8 = "",
+    /// steps of the plan, numbered when rendered
+    how: []const []const u8 = &.{},
+    outcome: []const u8 = "",
+    /// the whole message as written (used instead of the fields above)
+    text: []const u8 = "",
+    created: []const u8 = "",
+    by: []const u8 = "",
+    /// when it was pushed to you ("" = pending)
+    delivered: []const u8 = "",
+};
+
+/// Per-machine runtime state of the schedules (`run/schedule.json`, git-ignored).
+pub const Runtime = struct {
+    /// last time `schedule tick` ran (a long gap = the machine was off)
+    last_tick: []const u8 = "",
+    /// last time pending handoffs were pushed ("back at work")
+    handoffs_sent: []const u8 = "",
+    jobs: std.json.ArrayHashMap(JobState) = .{},
+
+    pub const JobState = struct {
+        /// latest due time already handled (run, or skipped)
+        last_due: []const u8 = "",
+        /// when it last actually ran, and how that went
+        last_run: []const u8 = "",
+        last_result: []const u8 = "",
+    };
 };
 
 /// Scraper output (see scraper/monday-scrape.ts).
@@ -281,6 +346,93 @@ pub const Store = struct {
             }
         }.lt);
         return list.items;
+    }
+
+    fn jobFile(s: Store, name: []const u8) ![]u8 {
+        return std.fmt.allocPrint(s.arena, "schedules/{s}.json", .{try safeId(s.arena, name)});
+    }
+
+    pub fn loadJob(s: Store, name: []const u8) !?Job {
+        return s.readJson(Job, try s.jobFile(name));
+    }
+
+    pub fn saveJob(s: Store, j: Job) !void {
+        try s.dir.createDirPath(s.io, "schedules");
+        try s.writeJson(try s.jobFile(j.name), j);
+    }
+
+    pub fn deleteJob(s: Store, name: []const u8) !void {
+        try s.dir.deleteFile(s.io, try s.jobFile(name));
+    }
+
+    /// All scheduled jobs, by name.
+    pub fn loadJobs(s: Store) ![]Job {
+        var list: std.ArrayList(Job) = .empty;
+        var jobs_dir = s.dir.openDir(s.io, "schedules", .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return &.{},
+            else => return err,
+        };
+        defer jobs_dir.close(s.io);
+        var it = jobs_dir.iterate();
+        while (try it.next(s.io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const bytes = try jobs_dir.readFileAlloc(s.io, entry.name, s.arena, max_file);
+            const j = std.json.parseFromSliceLeaky(Job, s.arena, bytes, parse_opts) catch |err| {
+                std.log.warn("skipping unreadable schedule schedules/{s}: {t}", .{ entry.name, err });
+                continue;
+            };
+            try list.append(s.arena, j);
+        }
+        std.mem.sort(Job, list.items, {}, struct {
+            fn lt(_: void, a: Job, b: Job) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.lt);
+        return list.items;
+    }
+
+    pub fn saveHandoff(s: Store, h: Handoff) !void {
+        try s.dir.createDirPath(s.io, "handoffs");
+        try s.writeJson(try std.fmt.allocPrint(s.arena, "handoffs/{s}.json", .{try safeId(s.arena, h.id)}), h);
+    }
+
+    pub fn deleteHandoff(s: Store, id: []const u8) !void {
+        try s.dir.deleteFile(s.io, try std.fmt.allocPrint(s.arena, "handoffs/{s}.json", .{try safeId(s.arena, id)}));
+    }
+
+    /// All handoffs, oldest first.
+    pub fn loadHandoffs(s: Store) ![]Handoff {
+        var list: std.ArrayList(Handoff) = .empty;
+        var hd = s.dir.openDir(s.io, "handoffs", .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return &.{},
+            else => return err,
+        };
+        defer hd.close(s.io);
+        var it = hd.iterate();
+        while (try it.next(s.io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const bytes = try hd.readFileAlloc(s.io, entry.name, s.arena, max_file);
+            const h = std.json.parseFromSliceLeaky(Handoff, s.arena, bytes, parse_opts) catch |err| {
+                std.log.warn("skipping unreadable handoff handoffs/{s}: {t}", .{ entry.name, err });
+                continue;
+            };
+            try list.append(s.arena, h);
+        }
+        std.mem.sort(Handoff, list.items, {}, struct {
+            fn lt(_: void, a: Handoff, b: Handoff) bool {
+                return idNumber(a.id) < idNumber(b.id);
+            }
+        }.lt);
+        return list.items;
+    }
+
+    pub fn loadRuntime(s: Store) !Runtime {
+        return (s.readJson(Runtime, "run/schedule.json") catch return .{}) orelse .{};
+    }
+
+    pub fn saveRuntime(s: Store, r: Runtime) !void {
+        try s.dir.createDirPath(s.io, "run");
+        try s.writeJson("run/schedule.json", r);
     }
 
     pub fn loadSnapshot(s: Store, file_path: []const u8) !Snapshot {

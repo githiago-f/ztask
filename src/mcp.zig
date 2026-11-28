@@ -5,6 +5,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cmd = @import("commands.zig");
 const store = @import("store.zig");
+const schedcmd = @import("schedcmd.zig");
+const handoffcmd = @import("handoffcmd.zig");
 const version = @import("build_options").version;
 
 const known_versions = [_][]const u8{ "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25" };
@@ -20,7 +22,10 @@ const instructions =
     "Set notify=true on update_task ONLY when the user must act or decide something (approve, answer, provide access); keep that note short and self-contained. " ++
     "Before you stop with work unfinished (end of session, context running out, handing over), call checkpoint_task with summary (where it stands) and next (exactly how to take off from here); another agent continues with resume_task. " ++
     "When a session ends with tasks still open, ztask writes an automatic checkpoint and tells the user (unfinished event). " ++
-    "now_tasks shows the current picture. scrape_remote only READS the linked Monday item's description and updates; it never writes to Monday.";
+    "now_tasks shows the current picture. " ++
+    "When the user wants something done at a set time (a daily digest, a weekly PR, a reminder), use add_schedule; runs missed while the machine was off are made up once and reported. " ++
+    "When the user asks for a handoff or update for their manager, write it with manager_handoff in the user's language and their model (intro, why it matters, numbered plan, expected result); ztask sends it to the user when they are back at work, ready to forward. " ++
+    "scrape_remote only READS the linked Monday item's description and updates; it never writes to Monday.";
 
 const status_enum = "\"enum\":[\"todo\",\"planned\",\"in_progress\",\"blocked\",\"done\",\"cancelled\"]";
 
@@ -42,6 +47,11 @@ const tools_json = "[" ++
     \\{"name":"scrape_remote","description":"READ-ONLY: open Monday with Playwright and refresh the description and updates of tasks linked to Monday items. May open a browser window. import=true also creates local tasks for board items assigned to the user.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Only this task; empty = all open linked tasks"},"import":{"type":"boolean"},"url":{"type":"string","description":"Board URL for import (default: config board_url)"},"debug":{"type":"boolean"}}}},
     \\{"name":"draft_update","description":"Text for the next update on the linked Monday item: local progress and plans logged since the latest Monday update. Does not post anything.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string"}}}},
     \\{"name":"task_history","description":"Recent progress log events.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Only this task"},"limit":{"type":"integer","default":30}}}},
+    \\{"name":"add_schedule","description":"Schedule a job: the pending-task digest (titles only) or a shell command, at set local times. Runs come from a timer that ticks every minute and at boot (`ztask schedule install`); a run missed while the machine was off is made up once when it is back, and the user is told what was missed. Commands get ZTASK_SCHEDULE_DUE / _LATE / _MISSED in their environment.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Job name (letters, digits, - and _)"},"when":{"type":"string","description":"\"daily 09:00\", \"09:00\", \"weekdays 18:30\", \"mon 09:00\", \"mon,wed,fri 09:00\", \"2026-12-01 09:00\" (once), @hourly/@daily/@weekly, or 5-field cron"},"digest":{"type":"boolean","description":"Send the titles of pending tasks"},"command":{"type":"string","description":"Shell command to run instead (sh -c), e.g. a script or `claude -p ...`"},"dir":{"type":"string","description":"Folder the command runs in (default: the folder this server runs in)"},"digest_project":{"type":"string","description":"Digest only this project (default: every project)"},"once":{"type":"boolean","description":"Remove the job after its first run"},"catch_up":{"type":"boolean","default":true,"description":"Make up a run missed while the machine was off (false = only report it)"},"replace":{"type":"boolean","description":"Replace a job with the same name"}},"required":["name","when"]}},
+    \\{"name":"list_schedules","description":"Scheduled jobs with their next and last run, the time zone and whether the timer is installed.","inputSchema":{"type":"object","properties":{}}},
+    \\{"name":"remove_schedule","description":"Delete a scheduled job.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
+    \\{"name":"manager_handoff","description":"Save a handoff for the user's manager: the message the user will forward (a task to propose, where work stands). ztask pushes it to the user when they are back at work (after the machine was off, or at the start of the day). Write it in the user's language, plainly, with a concrete example. Rendered as '<to>, <intro>', then 'Por que importa: <why>', then 'Como pretendemos fazer:' with the numbered how steps, then 'Resultado esperado: <outcome>'.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"task":{"type":"string","description":"Task id or title fragment it is about (optional)"},"to":{"type":"string","description":"The manager's name, e.g. Samuel"},"intro":{"type":"string","description":"Opening after the name: what is proposed or reported and where it came from, e.g. 'queria propor uma tarefa que saiu da call X: ...'"},"why":{"type":"string","description":"Why it matters: the problem today, with a real example"},"how":{"type":"array","items":{"type":"string"},"description":"The plan, one step per item (numbered when rendered)"},"outcome":{"type":"string","description":"Expected result"},"text":{"type":"string","description":"The whole message, used instead of the fields above"}}}},
+    \\{"name":"list_handoffs","description":"Handoffs for managers: pending ones (all=true: sent ones too). With id, the full text of one.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"all":{"type":"boolean"},"id":{"type":"string","description":"H-3: print this handoff's text"}}}},
     \\{"name":"init_tasks","description":"Initialise the global ztask store (~/.ztask) and optionally a Monday account/profile. Normally not needed: the store is created on first use.","inputSchema":{"type":"object","properties":{"board_url":{"type":"string"},"user":{"type":"string","description":"The user's name as shown on Monday"}}}}
 ++ "]";
 
@@ -253,6 +263,34 @@ pub const Server = struct {
         });
         if (eql(name, "resume_task")) return cmd.resumeTask(app, w, task);
         if (eql(name, "list_checkpoints")) return cmd.listCheckpoints(app, w, task);
+        if (eql(name, "add_schedule")) return schedcmd.add(app, w, str(args, "name"), .{
+            .when = str(args, "when"),
+            .command = str(args, "command"),
+            .digest = boolean(args, "digest"),
+            .dir = str(args, "dir"),
+            .project = str(args, "digest_project"),
+            .once = boolean(args, "once"),
+            .catch_up = optBool(args, "catch_up") orelse true,
+            .replace = boolean(args, "replace"),
+        });
+        if (eql(name, "list_schedules")) return schedcmd.list(app, w);
+        if (eql(name, "remove_schedule")) return schedcmd.remove(app, w, str(args, "name"));
+        if (eql(name, "manager_handoff")) return handoffcmd.add(app, w, .{
+            .task = task,
+            .to = str(args, "to"),
+            .intro = str(args, "intro"),
+            .why = str(args, "why"),
+            .how = if (args == .object and args.object.get("how") != null and args.object.get("how").? == .string)
+                try handoffcmd.splitSteps(arena, str(args, "how"))
+            else
+                try strings(arena, args, "how") orelse &.{},
+            .outcome = str(args, "outcome"),
+            .text = str(args, "text"),
+        });
+        if (eql(name, "list_handoffs")) {
+            if (str(args, "id").len > 0) return handoffcmd.show(app, w, str(args, "id"));
+            return handoffcmd.list(app, w, boolean(args, "all"));
+        }
         if (eql(name, "task_history")) {
             const limit = integer(args, "limit") orelse 30;
             const id = if (task.len > 0) (try cmd.resolve(app, w, task)).id else "";

@@ -29,10 +29,21 @@ jobs:
           "$BIN" create "ci task" -s in_progress
           "$BIN" note "it works"
           "$BIN" now
+          "$BIN" checkpoint --next "ci: take off from here"
+          "$BIN" resume | grep -q "ci: take off from here"
+          "$BIN" remind --dry-run
+          "$BIN" schedule add digest --at "daily 09:00" --digest
+          "$BIN" schedule list | grep -q "next:"
+          "$BIN" schedule run digest | grep -q "pending task"
+          "$BIN" schedule tick
+          "$BIN" manager add --to Sam --intro "queria propor X." --how "a; b" | grep -q "2. b"
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
                         '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
             | "$BIN" mcp | tee out.txt
           grep -q '"create_task"' out.txt
+          grep -q '"checkpoint_task"' out.txt
+          grep -q '"add_schedule"' out.txt
+          grep -q '"manager_handoff"' out.txt
 
   scraper:
     runs-on: ubuntu-latest
