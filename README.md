@@ -151,11 +151,33 @@ Browser mode (per profile: `ztask profile set <name> --mode ...`):
 If the account's token env var (default `$MONDAY_API_TOKEN`) is set, read-only GraphQL queries
 replace the browser. This is the most reliable mode.
 
-Monday changes its DOM over time. If a scrape returns empty descriptions or updates, run
-`ztask scrape --debug`. It saves `snapshots/debug/item.html` and `item.png`. Then override the CSS
-selectors with `ztask config set profiles.<name>.selectors.<key> "<css>"`. The keys are row,
-rowName, update, updateAuthor, updateTime, updateBody, description, itemTitle, itemStatus
-and scroller.
+### What is read: the layout file
+
+Where the scraper looks, and which board columns it keeps, comes from a JSON layout file:
+`scripts/selectors/monday.json` (the default, shipped with ztask) with a profile's own file
+merged over it. Create yours from the default and point the profile at it in one step:
+
+```sh
+ztask profile set work --selectors selectors/work.json   # created in ~/.ztask from the default
+```
+
+Edit only what differs on your boards. Your `selectors` replace the default per key and your
+`fields` per name; `match_user_in`, `empty_values` and `value_cleanup` replace the default list.
+
+- `selectors`: CSS selectors for rows, cells, updates, the item title, and so on. Each one is a
+  comma-separated list, tried in order.
+- `fields`: board columns to read from each row, found by column id (`col-identifier-<id>`) or
+  column title (`*` is a wildcard). `strip_color` drops the color word of status cells, and `map`
+  rewrites values (for example `"Crítico": "critical"`). `status` and `priority` feed the task:
+  an imported task takes the Monday priority, and a task without a priority gets it on refresh.
+  Every other field (assignee, timeline, your own columns) is kept under `monday.fields` and shown
+  by `ztask show`.
+- `match_user_in`: the fields searched for your name (whole words, case-insensitive) when
+  importing "my" items.
+
+If a scrape returns empty descriptions or updates, run `ztask scrape --debug`. It saves
+`snapshots/debug/item.html` and `item.png`, so you can fix the selectors in your layout file.
+Inline `profiles.<name>.selectors.<key>` overrides still work and take precedence.
 
 ## Agents
 

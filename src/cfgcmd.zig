@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const config = @import("config.zig");
 const cmd = @import("commands.zig");
+const assets = @import("assets.zig");
 const App = cmd.App;
 const fail = cmd.fail;
 const Error = cmd.Error;
@@ -115,6 +116,8 @@ pub const ProfileOptions = struct {
     channel: ?[]const u8 = null,
     browser_dir: ?[]const u8 = null,
     headless: ?bool = null,
+    /// layout JSON (relative to the store root); created from the default layout when missing
+    selectors_file: ?[]const u8 = null,
     use: bool = false,
 };
 
@@ -147,6 +150,15 @@ pub fn profileSet(app: *App, w: *Io.Writer, name: []const u8, o: ProfileOptions,
     try putStr(app, b, "profile_dir", o.browser_dir);
     if (o.headless) |h| try b.object.put(app.arena, "headless", .{ .bool = h });
     if (e.object.get("selectors") == null) try e.object.put(app.arena, "selectors", config.emptyObject());
+    try putStr(app, e, "selectors_file", o.selectors_file);
+    if (o.selectors_file) |sf| if (sf.len > 0) {
+        const abs = if (std.fs.path.isAbsolute(sf)) sf else try std.fs.path.join(app.arena, &.{ app.st.root, sf });
+        if (Io.Dir.cwd().access(app.io, abs, .{})) |_| {} else |_| {
+            if (std.fs.path.dirname(abs)) |d| try Io.Dir.cwd().createDirPath(app.io, d);
+            try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = abs, .data = assets.scraper_layout });
+            try w.print("Created {s} from the default layout: edit what differs on your boards.\n", .{abs});
+        }
+    };
 
     const make_active = o.use or config.str(app.config_root, "active_profile").len == 0;
     if (make_active) try app.config_root.object.put(app.arena, "active_profile", .{ .string = name });

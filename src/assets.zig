@@ -3,6 +3,8 @@
 pub const scraper_ts = @embedFile("scraper_ts");
 pub const scraper_package_json = @embedFile("scraper_package_json");
 pub const scraper_tsconfig = @embedFile("scraper_tsconfig");
+/// Default scraper layout (selectors + board fields); profiles can merge their own file over it.
+pub const scraper_layout = @embedFile("scraper_layout");
 pub const skill_md = @embedFile("skill_md");
 
 pub const ztask_gitignore =

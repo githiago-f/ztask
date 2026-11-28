@@ -45,7 +45,7 @@ const usage =
     \\  team    add|set <name> --account <acct> [--boards <url,url>] [--members <a,b>]
     \\  profile add|set <name> --account <acct> [--team <team>] [--board <url>] [--user <name>]
     \\                  [--mode persistent|cdp] [--cdp-url <url>] [--channel chrome|msedge|""]
-    \\                  [--browser-dir <dir>] [--headless true|false] [--use]
+    \\                  [--browser-dir <dir>] [--headless true|false] [--selectors <layout.json>] [--use]
     \\  profile use <name>
     \\  account|team|profile list | show <name> | rm <name> [--force]
     \\  config [show] | get <dotted.path> | set <dotted.path> <value> | unset <dotted.path> | path
@@ -78,7 +78,7 @@ const Args = struct {
         "--board", "--user", "--url",    "-s",     "--status", "-t",   "--task", "-n",     "--dir",
         "-d",      "--description",      "-p",     "--priority", "--tags", "--tag", "--monday", "--title",
         "--note",  "--plan",  "--profile", "--home", "--project", "--account", "--team", "--boards", "--members", "--token-env",
-        "--mode",  "--cdp-url", "--channel", "--browser-dir", "--headless",
+        "--mode",  "--cdp-url", "--channel", "--browser-dir", "--headless", "--selectors",
         "--type",  "--url-env", "--chat", "--webhook-env", "--events", "--enabled",
     };
 
@@ -417,6 +417,7 @@ fn manage(app: *cmd.App, w: *Io.Writer, arena: Allocator, command: []const u8, a
                 .channel = args.opt(&.{"--channel"}),
                 .browser_dir = args.opt(&.{"--browser-dir"}),
                 .headless = headless,
+                .selectors_file = args.opt(&.{"--selectors"}),
                 .use = args.flag("--use"),
             }, creating);
         },

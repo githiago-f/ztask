@@ -110,7 +110,7 @@ pub fn ensureHome(io: Io, arena: Allocator, root: []const u8) !void {
     try cwd.createDirPath(io, root);
     var dir = try cwd.openDir(io, root, .{});
     defer dir.close(io);
-    for ([_][]const u8{ "tasks", "scripts", "snapshots" }) |d| try dir.createDirPath(io, d);
+    for ([_][]const u8{ "tasks", "scripts", "scripts/selectors", "snapshots" }) |d| try dir.createDirPath(io, d);
     try writeIfMissing(io, dir, ".gitignore", assets.ztask_gitignore, false);
     try writeIfMissing(io, dir, "README.md", assets.ztask_readme, false);
     try writeIfMissing(io, dir, "log.jsonl", "", false);
@@ -118,6 +118,7 @@ pub fn ensureHome(io: Io, arena: Allocator, root: []const u8) !void {
     try writeIfChanged(io, arena, dir, "scripts/monday-scrape.ts", assets.scraper_ts);
     try writeIfChanged(io, arena, dir, "scripts/package.json", assets.scraper_package_json);
     try writeIfChanged(io, arena, dir, "scripts/tsconfig.json", assets.scraper_tsconfig);
+    try writeIfChanged(io, arena, dir, "scripts/selectors/monday.json", assets.scraper_layout);
     if (dir.access(io, config.file_name, .{})) |_| {} else |_| {
         try config.save(io, arena, dir, try config.load(io, arena, dir));
     }
@@ -741,10 +742,19 @@ pub fn show(app: *App, w: *Io.Writer, query: []const u8) Error!void {
         } else {
             try w.print("  scraped:  {s}\n", .{t.monday.fetched_at});
             if (t.monday.status.len > 0) try w.print("  status:   {s}\n", .{t.monday.status});
+            if (t.monday.priority.len > 0) try w.print("  priority: {s}\n", .{t.monday.priority});
+            var fit = t.monday.fields.map.iterator();
+            while (fit.next()) |kv| {
+                if (std.mem.eql(u8, kv.key_ptr.*, "status") or std.mem.eql(u8, kv.key_ptr.*, "priority")) continue;
+                try w.print("  {s}: {s}\n", .{ kv.key_ptr.*, kv.value_ptr.* });
+            }
             if (t.monday.description.len > 0) try w.print("  description:\n    {s}\n", .{t.monday.description});
             if (t.monday.updates.len > 0) try w.print("  updates ({d}, newest first):\n", .{t.monday.updates.len});
-            for (t.monday.updates[0..@min(10, t.monday.updates.len)]) |u|
-                try w.print("    - {s} {s}: {s}\n", .{ u.created_at, u.author, u.text });
+            for (t.monday.updates[0..@min(10, t.monday.updates.len)]) |u| {
+                try w.print("    - {s} {s}:\n", .{ u.created_at, u.author });
+                var lines = std.mem.splitScalar(u8, u.text, '\n');
+                while (lines.next()) |line| try w.print("        {s}\n", .{line});
+            }
         }
     }
     try w.writeAll("\nLog:\n");
@@ -903,10 +913,14 @@ pub fn ingest(app: *App, w: *Io.Writer, snapshot_path: []const u8, import: bool)
                 .url = if (item.url.len > 0) item.url else old.url,
                 .board = if (item.board.len > 0) item.board else old.board,
                 .status = if (item.status.len > 0) item.status else old.status,
+                .priority = if (item.priority.len > 0) item.priority else old.priority,
+                .fields = if (item.fields.map.count() > 0) item.fields else old.fields,
                 .description = if (item.description.len > 0) item.description else old.description,
                 .updates = if (item.updates.len > 0) item.updates else old.updates,
                 .fetched_at = ts,
             };
+            // the Monday priority fills in a missing local one; a local priority is never overwritten
+            if (t.priority.len == 0 and t.monday.priority.len > 0) t.priority = t.monday.priority;
             try app.st.saveTask(t);
             all_tasks.items[i] = t;
             refreshed += 1;
@@ -916,15 +930,18 @@ pub fn ingest(app: *App, w: *Io.Writer, snapshot_path: []const u8, import: bool)
             if (!std.mem.eql(u8, old.description, t.monday.description)) try msg.writer.writeAll("Monday description changed; ");
             if (old.status.len > 0 and !std.mem.eql(u8, old.status, t.monday.status))
                 try msg.writer.print("Monday status {s} -> {s}; ", .{ old.status, t.monday.status });
+            if (old.priority.len > 0 and !std.mem.eql(u8, old.priority, t.monday.priority))
+                try msg.writer.print("Monday priority {s} -> {s}; ", .{ old.priority, t.monday.priority });
             if (msg.written().len > 0) try app.log(t.id, "scrape", std.mem.trimEnd(u8, msg.written(), "; "));
         } else if (import) {
             const t: Task = .{
                 .id = try store.nextId(app.arena, all_tasks.items),
                 .title = item.name,
+                .priority = item.priority,
                 .created = ts,
                 .updated = ts,
                 .project = app.project,
-                .monday = .{ .id = item.id, .url = item.url, .board = item.board, .status = item.status, .description = item.description, .updates = item.updates, .fetched_at = ts },
+                .monday = .{ .id = item.id, .url = item.url, .board = item.board, .status = item.status, .priority = item.priority, .fields = item.fields, .description = item.description, .updates = item.updates, .fetched_at = ts },
             };
             try app.st.saveTask(t);
             try all_tasks.append(app.arena, t);

@@ -1,0 +1,47 @@
+{
+  "$comment": "ztask Monday scraper layout. Copy it with `ztask profile set <profile> --selectors <file>` and edit only what differs on your boards: your file is merged over this one (selectors per key, fields per name). Verified on monday.com 2026-11.",
+
+  "selectors": {
+    "row": "[data-testid='pulse-row'], .pulse-component-wrapper, .pulse-component, [role='row'][data-item-id]",
+    "rowName": "[data-testid='name-cell'] [class*='text'], .name-cell-text, .pulse-name-text, [class*='name-cell'] [class*='text']",
+    "cell": "[class*='col-identifier-']",
+    "cellText": "[class*='srOnly']",
+    "update": "[data-testid='post-component'], [data-testid='update-component'], .post-component, [class*='PostComponent'], [class*='update-component'], [class*='UpdateComponent']",
+    "updateAuthor": "[data-testid^='text_post-author'], [class*='post-header'] [class*='name'], [class*='author'], [class*='creator'], [class*='UserName']",
+    "updateTime": "[data-testid='post-timestamp'], time, [class*='post-time'], [class*='time-stamp'], [class*='timestamp'], [class*='TimeAgo']",
+    "updateBody": "[class*='postBodyContent'], [data-testid='post-renderer-component'], [class*='post-body'], [class*='update-body'], [class*='UpdateBody'], [class*='body-text'], .ql-editor",
+    "updateExpander": "[class*='postExpander'], [aria-label^='... ']",
+    "updatesLoading": "[data-testid='post-skeleton']",
+    "updatesList": "[data-testid='posts-list-container']",
+    "description": "[data-testid='item-description'], [class*='item-description'], [class*='ItemDescription'], [class*='pulse-description']",
+    "itemTitle": ".item-page-item-name h2, [data-testid='item-name'], [class*='pulse-page-header'] [class*='name'], [class*='ItemName'], [class*='item-name']",
+    "boardName": "[data-testid='board-name'], .board-name, [class*='BoardName'], h1",
+    "scroller": ".board-content, [class*='board-content'], [class*='BoardContent'], [class*='scrollable']"
+  },
+
+  "$fields": "Board columns to read from each row. A cell is found by its column id (the col-identifier-<id> class) or its column title, both matched case-insensitively against `columns` (* is a wildcard). Its screen-reader text reads \"<column title> <item name> <value> [color]\"; the value is what follows the item name. strip_color drops the trailing color word of status/label cells. map turns values into others (keys compared lowercase, ignoring emoji and punctuation). status and priority feed the task; the rest are kept under monday.fields.",
+  "fields": {
+    "status": { "columns": ["*status*", "Status", "Estado"], "strip_color": true },
+    "priority": {
+      "columns": ["*priority*", "Priority", "Prioridade", "Prioridad"],
+      "strip_color": true,
+      "map": {
+        "critical": "critical", "crítico": "critical", "critico": "critical", "crítica": "critical", "urgent": "critical", "urgente": "critical",
+        "high": "high", "alta": "high", "alto": "high",
+        "medium": "medium", "média": "medium", "media": "medium", "médio": "medium", "medio": "medium",
+        "low": "low", "baixa": "low", "baixo": "low", "baja": "low"
+      }
+    },
+    "assignee": { "columns": ["*owner*", "*person*", "*people*", "Owner", "Person", "Responsável", "Responsable"] },
+    "timeline": { "columns": ["*timeline*", "*date*", "Timeline", "Cronograma", "Due date", "Prazo"] }
+  },
+
+  "$match_user_in": "Fields searched for config.user (as whole words) when discovering \"my\" items. Empty or no matching column: every cell of the row is searched.",
+  "match_user_in": ["assignee"],
+
+  "$empty_values": "Cell values that mean \"no value\" (regular expressions, case-insensitive).",
+  "empty_values": ["^no .* selected$", "^no dates$", "^empty(, editable number)?$", "^-$"],
+
+  "$value_cleanup": "Regular expressions removed from every cell value.",
+  "value_cleanup": [",\\s*editable number$"]
+}

@@ -28,6 +28,10 @@ pub const Remote = struct {
     url: []const u8 = "",
     board: []const u8 = "",
     status: []const u8 = "",
+    /// Monday priority, mapped by the layout file (low | medium | high | critical, or as shown)
+    priority: []const u8 = "",
+    /// Board columns named in the layout file's "fields" (assignee, timeline, ...)
+    fields: std.json.ArrayHashMap([]const u8) = .{},
     description: []const u8 = "",
     updates: []const Update = &.{},
     fetched_at: []const u8 = "",
@@ -81,6 +85,8 @@ pub const Snapshot = struct {
         url: []const u8 = "",
         board: []const u8 = "",
         status: []const u8 = "",
+        priority: []const u8 = "",
+        fields: std.json.ArrayHashMap([]const u8) = .{},
         description: []const u8 = "",
         updates: []const Update = &.{},
     };

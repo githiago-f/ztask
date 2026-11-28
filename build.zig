@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
     // Files written out by `ztask init` / `ztask install-skill`.
     root_module.addAnonymousImport("scraper_ts", .{ .root_source_file = b.path("scraper/monday-scrape.ts") });
     root_module.addAnonymousImport("scraper_package_json", .{ .root_source_file = b.path("scraper/package.json") });
+    root_module.addAnonymousImport("scraper_layout", .{ .root_source_file = b.path("scraper/selectors/monday.json") });
     root_module.addAnonymousImport("scraper_tsconfig", .{ .root_source_file = b.path("scraper/tsconfig.json") });
     root_module.addAnonymousImport("skill_md", .{ .root_source_file = b.path("skills/ztask/SKILL.md") });
 

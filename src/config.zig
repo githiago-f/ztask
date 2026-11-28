@@ -8,7 +8,8 @@
 //!   "accounts": { "<name>": { "url": "https://acme.monday.com", "user": "Your Name", "token_env": "MONDAY_API_TOKEN" } },
 //!   "teams":    { "<name>": { "account": "<account>", "boards": ["https://acme.monday.com/boards/1"], "members": ["..."] } },
 //!   "profiles": { "<name>": { "account": "<account>", "team": "<team>", "board_url": "", "user": "",
-//!                             "browser": { "mode": "persistent", ... }, "selectors": {} } },
+//!                             "browser": { "mode": "persistent", ... }, "selectors": {},
+//!                             "selectors_file": "selectors/<profile>.json" } },
 //!   "notifiers": { "<name>": { "type": "ntfy|telegram|slack", ... } }   (see notify.zig)
 //! }
 //!
@@ -33,6 +34,8 @@ pub const Effective = struct {
     node: []const u8 = "node",
     browser: Value = .null,
     selectors: Value = .null,
+    /// Layout JSON merged over scripts/selectors/monday.json (relative to the store root).
+    selectors_file: []const u8 = "",
 };
 
 pub fn emptyObject() Value {
@@ -214,6 +217,7 @@ pub fn effective(root: Value, override: []const u8) !Effective {
     e.user = str(prof, "user");
     e.browser = prof.object.get("browser") orelse .null;
     e.selectors = prof.object.get("selectors") orelse .null;
+    e.selectors_file = str(prof, "selectors_file");
     if (e.account.len > 0) if (section(root, "accounts")) |accts| if (accts.get(e.account)) |a| {
         e.account_url = str(a, "url");
         if (e.user.len == 0) e.user = str(a, "user");
@@ -239,8 +243,13 @@ pub fn scraperConfig(arena: Allocator, e: Effective, root_dir: []const u8) ![]u8
         try copy.object.put(arena, "profile_dir", .{ .string = try std.fs.path.join(arena, &.{ root_dir, rel }) });
         browser = copy;
     }
+    const layout = if (e.selectors_file.len == 0 or std.fs.path.isAbsolute(e.selectors_file))
+        e.selectors_file
+    else
+        try std.fs.path.join(arena, &.{ root_dir, e.selectors_file });
     return std.json.Stringify.valueAlloc(arena, .{
         .profile = e.profile,
+        .selectors_file = layout,
         .board_url = e.board_url,
         .user = e.user,
         .browser = browser,
