@@ -244,7 +244,7 @@ it pushes it to you, ready to copy. "Back" is the first tick after the machine w
 
 ```sh
 ztask manager add -t T-12 --to PO \
-  --intro 'queria propor uma tarefa que saiu da call "BO 1": criar um contrato validado entre os eventos da fila SQS e o manager-v2.' \
+  --intro 'queria propor uma tarefa que saiu da call "BO 1": criar um contrato validado entre os eventos da fila e o projeto-a' \
   --why 'hoje o projeto aceita qualquer mensagem dos producers sem conferir o formato. ...' \
   --how 'Um schema (zod) para cada tipo de evento; A validação fica na entrada da fila; ...' \
   --outcome 'erros de formato aparecem na hora e com a origem identificada.'
