@@ -16,6 +16,7 @@ const config = @import("config.zig");
 const notify = @import("notify.zig");
 const sched = @import("schedule.zig");
 const handoffcmd = @import("handoffcmd.zig");
+const scan = @import("scan.zig");
 const App = cmd.App;
 const Error = cmd.Error;
 const fail = cmd.fail;
@@ -369,13 +370,21 @@ pub fn tick(app: *App, w: *Io.Writer, opts: TickOptions) Error!void {
         }
     }
     if (opts.dry_run) return;
+    // uncommitted work: scan the known repos every scan_every minutes, no agent needed
+    var scanned = false;
+    if (scan.due(app, now)) {
+        var sink: Io.Writer.Allocating = .init(app.arena);
+        scan.scan(app, &sink.writer, .{ .auto = true }) catch |err| try w.print("scan failed: {t}\n", .{err});
+        try w.writeAll(sink.written());
+        scanned = true;
+    }
     if (missed.items.len > 0) try reportMissed(app, w, missed.items, prev_tick, now, z);
     // back at work: pending handoffs for your managers
     const handed = try handoffcmd.backAtWork(app, w, z, now, prev_tick, secsOf(rt.handoffs_sent));
     if (handed) rt.handoffs_sent = try isoOf(app, now);
     rt.last_tick = try isoOf(app, now);
     try app.st.saveRuntime(rt);
-    if (ran == 0 and missed.items.len == 0 and !handed) try w.writeAll("Nothing due.\n");
+    if (ran == 0 and missed.items.len == 0 and !handed and !scanned) try w.writeAll("Nothing due.\n");
 }
 
 /// One `missed` push listing what came due while the machine was away.

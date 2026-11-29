@@ -7,6 +7,7 @@ const mcp = @import("mcp.zig");
 const cfgcmd = @import("cfgcmd.zig");
 const schedcmd = @import("schedcmd.zig");
 const handoffcmd = @import("handoffcmd.zig");
+const scan = @import("scan.zig");
 
 pub const version = @import("build_options").version;
 
@@ -17,7 +18,7 @@ const usage =
     \\
     \\Tasks live in one global store: --home, $ZTASK_HOME, or ~/.ztask (its own git repo, one commit
     \\per change). Each task belongs to a project: --project, $ZTASK_PROJECT, or the name of the git
-    \\root folder of --dir / the current folder. Views show the current project; -A / --all-projects
+    \\repo of --dir / the current folder (every worktree of a repo is the same project). Views show the current project; -A / --all-projects
     \\shows every project.
     \\
     \\Tasks       (<task> = T-3 / 3, Monday item id, or part of the title; omitted = current task)
@@ -25,6 +26,7 @@ const usage =
     \\  update [<task>] [-s <status>] [--title ..] [-d ..] [-p ..] [--tags ..] [--monday <url>]
     \\                  [--note <what was done>] [--plan <what is next>]
     \\                  [--notify]       also push the note to your notifiers (user must act)
+    \\                  [--remind daily|urgent|off|default]   stale reminders for this task (see scan)
     \\  note [-t <task>] <message>       shortcut: update --note
     \\  plan [-t <task>] <message>       shortcut: update --plan
     \\  start <task> | done [<task>] | block [<task>] <reason>   shortcuts for status changes
@@ -44,6 +46,18 @@ const usage =
     \\  remind [--stale 2h] [--force] [--dry-run] [--no-checkpoint]
     \\                                   push open in_progress/blocked work to your notifiers
     \\                                   (once per task until it moves; for cron / agent hooks)
+    \\
+    \\Uncommitted work   (no agent needed: the schedule timer scans every 15 min)
+    \\  scan [--push] [--stale 2h] [--dry-run] [--add <folder>]
+    \\                                   git status of every worktree of the repos ztask was used in
+    \\                                   (plus children of `config set scan_roots '["~/projects"]'`);
+    \\                                   one task per dirty tree, closed once it is clean. Stale work
+    \\                                   (idle past --stale / scan_stale, 2h) goes in ONE reminder a
+    \\                                   day (remind_every, 24h): uncommitted trees, and tasks you
+    \\                                   mark with `update <task> --remind daily`. `--remind urgent`
+    \\                                   also nags every urgent_every (1h); `--remind off` silences.
+    \\                                   --push sends now. scan_every (minutes) sets the timer's pace;
+    \\                                   `config set scan off` stops automatic scans
     \\
     \\  digest [--push]                  pending task titles (every project; --project to narrow);
     \\                                   --push also sends them to your notifiers
@@ -112,7 +126,7 @@ const Args = struct {
         "--note",  "--plan",  "--profile", "--home", "--project", "--account", "--team", "--boards", "--members", "--token-env",
         "--mode",  "--cdp-url", "--channel", "--browser-dir", "--headless", "--selectors",
         "--type",  "--url-env", "--chat", "--webhook-env", "--events", "--enabled",
-        "--summary", "--next", "--files", "--stale",
+        "--summary", "--next", "--files", "--stale", "--add", "--remind",
         "--at",    "--run", "--to", "--intro", "--why", "--how", "--outcome", "--text",
     };
 
@@ -308,6 +322,8 @@ fn run(
     app.env = ctx.env;
     app.dir = ctx.project_dir;
     app.all_projects = args.flag("--all-projects") or args.flag("-A");
+    // the scan covers every repo ztask has been used in: no setup per repo or worktree
+    scan.register(&app, ctx.project_dir);
     try dispatch(&app, arena, ctx, command, args, w);
     app.commit();
 }
@@ -336,6 +352,7 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
         .priority = args.opt(&.{ "-p", "--priority" }),
         .tags = try args.tags(arena),
         .monday_url = args.opt(&.{"--monday"}),
+        .remind = args.opt(&.{"--remind"}),
         .note = args.opt(&.{"--note"}),
         .plan = args.opt(&.{"--plan"}),
         .notify = args.flag("--notify"),
@@ -378,10 +395,19 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
     if (C.is(command, &.{ "remind", "unfinished" })) {
         const stale = args.get(&.{"--stale"});
         return cmd.remind(app, w, .{
-            .stale_minutes = if (stale.len > 0) parseMinutes(stale) orelse return cmd.fail(w, "--stale takes minutes or a duration like 90m, 2h, 1d", .{}) else 0,
+            .stale_minutes = if (stale.len > 0) store.parseMinutes(stale) orelse return cmd.fail(w, "--stale takes minutes or a duration like 90m, 2h, 1d", .{}) else 0,
             .force = args.flag("--force"),
             .dry_run = args.flag("--dry-run"),
             .auto_checkpoint = !args.flag("--no-checkpoint"),
+        });
+    }
+    if (C.is(command, &.{"scan"})) {
+        const stale = args.get(&.{"--stale"});
+        return scan.scan(app, w, .{
+            .push = args.flag("--push"),
+            .dry_run = args.flag("--dry-run"),
+            .stale_minutes = if (stale.len > 0) store.parseMinutes(stale) orelse return cmd.fail(w, "--stale takes minutes or a duration like 90m, 2h, 1d", .{}) else null,
+            .add = if (args.opt(&.{"--add"})) |a| try std.fs.path.resolve(arena, &.{ ctx.project_dir, a }) else "",
         });
     }
     if (C.is(command, &.{ "digest", "pending" })) return schedcmd.digestNow(app, w, if (args.opt(&.{"--project"}) != null) ctx.project else "", args.flag("--push"));
@@ -476,26 +502,6 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
     return cmd.fail(w, "unknown command \"{s}\" (see `ztask help`)", .{command});
 }
 
-/// "90", "90m", "2h", "1d" -> minutes.
-fn parseMinutes(s: []const u8) ?u64 {
-    if (s.len == 0) return null;
-    const unit: u64 = switch (s[s.len - 1]) {
-        'm' => 1,
-        'h' => 60,
-        'd' => 24 * 60,
-        else => 0,
-    };
-    const digits = if (unit == 0) s else s[0 .. s.len - 1];
-    const n = std.fmt.parseInt(u64, digits, 10) catch return null;
-    return n * (if (unit == 0) 1 else unit);
-}
-
-test "parseMinutes" {
-    try std.testing.expectEqual(@as(?u64, 120), parseMinutes("2h"));
-    try std.testing.expectEqual(@as(?u64, 45), parseMinutes("45"));
-    try std.testing.expect(parseMinutes("soon") == null);
-}
-
 /// `ztask account|team|profile <add|set|list|rm|use|show> [name] [options]`
 fn manage(app: *cmd.App, w: *Io.Writer, arena: Allocator, command: []const u8, args: Args) cmd.Error!void {
     const sec = std.meta.stringToEnum(cfgcmd.Section, command).?;
@@ -548,4 +554,5 @@ test {
     _ = @import("schedule.zig");
     _ = schedcmd;
     _ = handoffcmd;
+    _ = scan;
 }

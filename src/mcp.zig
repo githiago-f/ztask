@@ -7,6 +7,7 @@ const cmd = @import("commands.zig");
 const store = @import("store.zig");
 const schedcmd = @import("schedcmd.zig");
 const handoffcmd = @import("handoffcmd.zig");
+const scan = @import("scan.zig");
 const version = @import("build_options").version;
 
 const known_versions = [_][]const u8{ "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25" };
@@ -23,6 +24,7 @@ const instructions =
     "Before you stop with work unfinished (end of session, context running out, handing over), call checkpoint_task with summary (where it stands) and next (exactly how to take off from here); another agent continues with resume_task. " ++
     "When a session ends with tasks still open, ztask writes an automatic checkpoint and tells the user (unfinished event). " ++
     "now_tasks shows the current picture. " ++
+    "When the user asks where work was left unfinished or uncommitted (across repos and worktrees), use scan_repos; the schedule timer already runs it and sends one stale-work reminder a day, so do not schedule it. Set remind (daily/urgent/off) on update_task only when the user asks. " ++
     "When the user asks what is pending, for a digest, or to be sent one, use digest_tasks (push=true sends it). When the user wants something done at a set time (a daily digest, a weekly PR, a reminder), use add_schedule; runs missed while the machine was off are made up once and reported. " ++
     "When the user asks for a handoff, proposal or update for their manager, gather the facts from the task, its log and the code, then write it with manager_handoff in the user's language and their model (intro naming the origin, why it matters with a real example, numbered plan, expected result); ztask sends it to the user when they are back at work (send_handoff sends it now). " ++
     "scrape_remote only READS the linked Monday item's description and updates; it never writes to Monday.";
@@ -40,7 +42,7 @@ const tools_json = "[" ++
     \\,"default":"todo"},"priority":{"type":"string","enum":["low","medium","high","critical"]},"tags":{"type":"array","items":{"type":"string"}},"monday_url":{"type":"string","description":"Monday item URL (.../pulses/<id>) or item id"}},"required":["title"]}},
     \\{"name":"update_task","description":"Update a local task's fields and/or append a progress note or planned next step to its log. Setting status=in_progress makes it the current task.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Task id or title fragment. Empty = current task"},"status":{"type":"string",
 ++ status_enum ++
-    \\},"title":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"monday_url":{"type":"string"},"note":{"type":"string","description":"What was just done"},"plan":{"type":"string","description":"What you will do next"},"notify":{"type":"boolean","description":"Push this note to the user now. Only when they must act or decide; status changes are pushed automatically"}}}},
+    \\},"title":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"monday_url":{"type":"string"},"remind":{"type":"string","enum":["daily","urgent","off","default"],"description":"Stale reminders for this task. ONLY set it when the user explicitly asks: daily = in the once-a-day stale reminder; urgent = also nagged every hour while stale; off = never; default = uncommitted-work tasks daily, others none"},"note":{"type":"string","description":"What was just done"},"plan":{"type":"string","description":"What you will do next"},"notify":{"type":"boolean","description":"Push this note to the user now. Only when they must act or decide; status changes are pushed automatically"}}}},
     \\{"name":"checkpoint_task","description":"Record a handoff for a task so another agent (or a later session) can take off from here: where it stands, how to continue, files to read first. The git branch, commit and uncommitted files are captured automatically. Call it before you stop with the task unfinished.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"task":{"type":"string","description":"Task id or title fragment. Empty = current task"},"summary":{"type":"string","description":"Where things stand: what is done, what is half done, decisions made (default: the last note)"},"next":{"type":"string","description":"How to take off from here: concrete next steps, commands to run, open questions (default: the last plan)"},"files":{"type":"array","items":{"type":"string"},"description":"Files the next agent should read first (default: the uncommitted files)"}}}},
     \\{"name":"resume_task","description":"Read the handoff for a task: its latest checkpoint (summary, next steps, files, git state compared to now) and everything logged since. Use it when picking up work another agent or session left.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Task id or title fragment. Empty = current task"}}}},
     \\{"name":"list_checkpoints","description":"List checkpoints (handoffs) of the project, or of one task.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Only this task"}}}},
@@ -55,6 +57,7 @@ const tools_json = "[" ++
     \\{"name":"digest_tasks","description":"The pending-task digest now: titles of every todo/planned/in-progress/blocked task (every project unless project is given). push=true also sends it to the user's notifiers. To send it at set times, use add_schedule with digest=true.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Only this project (default: every project)"},"push":{"type":"boolean","description":"Also send it to the user's phone/chat"}}}},
     \\{"name":"run_schedule","description":"Run a scheduled job now (its schedule is unchanged) and push its result.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
     \\{"name":"send_handoff","description":"Push a manager handoff to the user now instead of waiting until they are back at work. Empty id = every pending one.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"H-3; empty = all pending"}}}},
+    \\{"name":"scan_repos","description":"Find uncommitted git changes in every worktree of the repos ztask knows (every repo it was used in, plus config scan_roots) and keep one task per dirty tree (tag uncommitted; it closes itself once the tree is clean). Use it when the user asks where they left work unfinished or uncommitted. The schedule timer already runs it every 15 minutes without an agent and sends at most one stale-work reminder a day.","inputSchema":{"type":"object","properties":{"push":{"type":"boolean","description":"Send the stale-work reminder now instead of waiting for the daily one (only when the user asks)"},"stale":{"type":"string","description":"Idle time before a reminder, e.g. 90m, 2h (default: config scan_stale, else 2h)"},"dry_run":{"type":"boolean","description":"Report only: open, close and send nothing"},"add":{"type":"string","description":"Also watch the git repo of this folder from now on"}}}},
     \\{"name":"init_tasks","description":"Initialise the global ztask store (~/.ztask) and optionally a Monday account/profile. Normally not needed: the store is created on first use.","inputSchema":{"type":"object","properties":{"board_url":{"type":"string"},"user":{"type":"string","description":"The user's name as shown on Monday"}}}}
 ++ "]";
 
@@ -87,6 +90,17 @@ pub const Server = struct {
         defer arena_state.deinit();
 
         std.log.info("ztask {s} MCP server on stdio (store: {s}, project: {s})", .{ version, srv.home, srv.project });
+        // remember this repo for `ztask scan`: no setup per repo or worktree
+        {
+            var reg_arena: std.heap.ArenaAllocator = .init(srv.gpa);
+            defer reg_arena.deinit();
+            if (cmd.App.open(srv.io, reg_arena.allocator(), srv.home, srv.profile, srv.project)) |app_v| {
+                var app = app_v;
+                defer app.close();
+                app.env = srv.env;
+                scan.register(&app, srv.dir);
+            } else |err| std.log.warn("could not open the store: {t}", .{err});
+        }
         while (true) {
             _ = arena_state.reset(.retain_capacity);
             const line = in.interface.takeDelimiter('\n') catch |err| switch (err) {
@@ -248,6 +262,7 @@ pub const Server = struct {
             .priority = optStr(args, "priority"),
             .tags = try strings(arena, args, "tags"),
             .monday_url = optStr(args, "monday_url"),
+            .remind = optStr(args, "remind"),
             .note = optStr(args, "note"),
             .plan = optStr(args, "plan"),
             .notify = boolean(args, "notify"),
@@ -276,6 +291,15 @@ pub const Server = struct {
             .catch_up = optBool(args, "catch_up") orelse true,
             .replace = boolean(args, "replace"),
         });
+        if (eql(name, "scan_repos")) {
+            const stale = str(args, "stale");
+            return scan.scan(app, w, .{
+                .push = boolean(args, "push"),
+                .dry_run = boolean(args, "dry_run"),
+                .stale_minutes = if (stale.len > 0) store.parseMinutes(stale) orelse return cmd.fail(w, "stale takes minutes or a duration like 90m, 2h, 1d", .{}) else null,
+                .add = str(args, "add"),
+            });
+        }
         if (eql(name, "list_schedules")) return schedcmd.list(app, w);
         if (eql(name, "digest_tasks")) return schedcmd.digestNow(app, w, str(args, "project"), boolean(args, "push"));
         if (eql(name, "run_schedule")) return schedcmd.runNow(app, w, str(args, "name"));

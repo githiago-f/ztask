@@ -328,6 +328,7 @@ fn writeTaskLine(app: *const App, w: *Io.Writer, t: Task, st: store.State) !void
     if (!std.mem.eql(u8, t.project, app.project)) try w.print("  @{s}", .{if (t.project.len > 0) t.project else "?"});
     if (t.priority.len > 0) try w.print("  ({s})", .{t.priority});
     for (t.tags) |tag| try w.print(" #{s}", .{tag});
+    if (t.remind.len > 0) try w.print("  [remind: {s}]", .{t.remind});
     if (t.monday.url.len > 0 or t.monday.id.len > 0) {
         try w.writeAll("  [monday");
         if (t.monday.status.len > 0) try w.print(": {s}", .{t.monday.status});
@@ -415,6 +416,8 @@ pub const UpdateOptions = struct {
     priority: ?[]const u8 = null,
     tags: ?[]const []const u8 = null,
     monday_url: ?[]const u8 = null,
+    /// stale reminders: daily | urgent | off | "" (default)
+    remind: ?[]const u8 = null,
     /// progress note appended to the log
     note: ?[]const u8 = null,
     /// planned next step appended to the log
@@ -455,6 +458,18 @@ pub fn update(app: *App, w: *Io.Writer, query: []const u8, opts: UpdateOptions) 
         t.monday = linkRemote(v);
         changed = true;
     }
+    if (opts.remind) |v| {
+        const ok = for ([_][]const u8{ "", "daily", "urgent", "off", "default" }) |r| {
+            if (std.mem.eql(u8, r, v)) break true;
+        } else false;
+        if (!ok) return fail(w, "unknown remind \"{s}\" (daily|urgent|off|default)", .{v});
+        const r = if (std.mem.eql(u8, v, "default")) "" else v;
+        if (!std.mem.eql(u8, r, t.remind)) {
+            try sw.print("remind: {s} -> {s}; ", .{ if (t.remind.len > 0) t.remind else "default", if (r.len > 0) r else "default" });
+            t.remind = r;
+            changed = true;
+        }
+    }
     var status_msg: []const u8 = "";
     if (opts.status) |v| {
         const s = parseStatus(v) orelse
@@ -466,7 +481,7 @@ pub fn update(app: *App, w: *Io.Writer, query: []const u8, opts: UpdateOptions) 
         }
     }
     if (!changed and opts.note == null and opts.plan == null)
-        return fail(w, "nothing to update (give status, title, description, priority, tags, note or plan)", .{});
+        return fail(w, "nothing to update (give status, title, description, priority, tags, remind, note or plan)", .{});
 
     if (changed) {
         t.updated = try store.nowIso(app.io, app.arena);

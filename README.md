@@ -30,8 +30,9 @@ repository** and commits after every change, e.g. `[notes-mcp] T-3 status: todo 
   browser-profile/   scraper's browser logins (git-ignored)
 ```
 
-Every task belongs to a **project**. By default that's the name of the git root folder you
-(or the agent) are working in. `--project <name>` or `$ZTASK_PROJECT` sets it explicitly.
+Every task belongs to a **project**. By default that's the name of the git repo you (or the
+agent) are working in. Every **worktree** of a repo is the same project: a linked worktree in
+`../app-feat` counts as `app`, so there is nothing to set up per worktree. `--project <name>` or `$ZTASK_PROJECT` sets it explicitly.
 Views (`list`, `filter`, `search`, `now`, `history`, `scrape`) show only the current project;
 `-A` / `--all-projects` (`all_projects: true` over MCP) shows every project. Each project has its
 own current task. `ztask projects` lists them all.
@@ -182,6 +183,55 @@ ztask tells you when work is left open, two ways:
   0 9-19 * * 1-5  ZTASK_TELEGRAM_TOKEN=... ztask -A remind --stale 2h
   ```
 
+## Uncommitted work (git scan)
+
+ztask also finds work you left uncommitted, without any agent involved. It remembers every git
+repo it is used in (any CLI command, or an agent's MCP session), so it needs no setup per repo.
+To also cover repos you never used it in, list the folders that hold them:
+
+```sh
+ztask config set scan_roots '["~/projects"]'   # the folder itself and its direct children
+ztask scan                  # git status of every worktree of every known repo
+ztask scan --add ../app     # watch that repo from now on
+```
+
+For each working tree with uncommitted changes (the main one and every linked worktree), `scan`
+keeps one task in the repo's project, titled `Uncommitted changes in app (feat, worktree
+app-feat)` and tagged `uncommitted`. It lists the changed files and closes itself once the tree
+is clean. Cancel it while the tree is still dirty, and the scan leaves that tree alone until it
+is clean again.
+
+### Stale work: one reminder a day
+
+With the schedule timer installed (`ztask schedule install`), ztask scans every 15 minutes. It
+sends you **at most one reminder a day** listing everything stale, meaning nothing has happened
+to it for 2 hours:
+
+- every uncommitted tree that nobody is working on (no ztask activity in that project lately);
+- tasks **you** mark with `--remind daily`. Other tasks are never part of it.
+
+Only you decide that something is worth more noise. A task marked `urgent` is also nagged
+every hour while it stays stale. `off` keeps any task out, uncommitted trees included:
+
+```sh
+ztask update T-12 --remind daily     # include it in the daily stale reminder
+ztask update T-12 --remind urgent    # also nag me every hour while it is stale
+ztask update T-12 --remind off       # never remind me about it
+ztask update T-12 --remind default   # back to normal (uncommitted trees: daily, others: none)
+```
+
+```sh
+ztask config set scan_stale 4h      # idle time before something counts as stale (default 2h)
+ztask config set remind_every 24h   # time between stale reminders (default 24h)
+ztask config set urgent_every 2h    # how often urgent tasks are nagged (default 1h)
+ztask config set scan_every 30      # minutes between automatic scans (default 15)
+ztask config set scan off           # no automatic scans (ztask scan still works)
+```
+
+`ztask scan` prints what is stale and when the next reminder goes out. `--push` sends it right away, `--stale 30m` overrides the idle time and `--dry-run`
+only prints. Agents call it as the `scan_repos` tool. The list of known repos and the scan's
+state live in `run/scan.json`. They are machine-local, so they are not committed.
+
 ## Handoffs (checkpoints)
 
 A checkpoint is a handoff note for the next agent, or for your own next session: where a task
@@ -276,6 +326,7 @@ with the `--how` steps numbered (separate them with `;` or newlines), then `Resu
 | `resume_task`   | `resume [<task>]`                    | read the latest handoff and what happened since |
 | `list_checkpoints` | `checkpoints [<task>]`            | list handoffs |
 | -               | `remind [--stale 2h] [--force] [--dry-run] [--no-checkpoint]` | push open work to your notifiers |
+| `scan_repos`    | `scan [--push] [--stale 2h] [--dry-run] [--add <folder>]` | uncommitted changes in every worktree of known repos: one task each, reminders |
 | `digest_tasks`  | `digest [--push]`                    | pending task titles now; `--push` sends them |
 | `run_schedule`  | `schedule run <name>`                | run a job now |
 | `send_handoff`  | `manager send [<id>]`                | push a manager handoff now |

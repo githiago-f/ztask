@@ -75,6 +75,14 @@ Resultado esperado: <outcome>
 
 ## Digests and schedules
 
+- "Where did I leave work unfinished?", "what is uncommitted?": `scan_repos` (`ztask scan`)
+  runs git status in every worktree of every repo ztask knows and keeps one task per dirty tree
+  (tag `uncommitted`). The schedule timer already runs it and sends the user one stale-work
+  reminder a day, so you do not need to schedule it. Every worktree of a repo is the same project: no
+  setup is needed per worktree.
+- Stale reminders belong to the user: they get at most one a day. Set `remind` on a task
+  (`daily`, `urgent`, `off`; `ztask update <task> --remind ..`) ONLY when the user asks you to.
+  Never mark anything `urgent` on your own.
 - "What is pending?", "send me a digest": `digest_tasks` (`ztask digest`) lists the titles of
   every open task; `push: true` (`--push`) also sends it to the user's phone/chat.
 - "Every day at 9, send me ...", "on Monday at 9, open a PR": `add_schedule`. For the digest,

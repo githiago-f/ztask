@@ -8,7 +8,8 @@
 //!   .ztask/checkpoints/<id>.json  handoffs: where a task stands and how to take off from there
 //!   .ztask/schedules/<name>.json  scheduled jobs (`ztask schedule`)
 //!   .ztask/handoffs/H-<n>.json  handoffs for a manager, sent to you when you are back (`ztask manager`)
-//!   .ztask/run/               machine-local runtime state: schedule ticks, job output (git-ignored)
+//!   .ztask/run/               machine-local runtime state: schedule ticks, job output,
+//!                             known repos + git scan state (git-ignored)
 //!   .ztask/scripts/           Playwright scraper (TypeScript, read-only)
 //!   .ztask/snapshots/         raw scraper output (git-ignored)
 const std = @import("std");
@@ -53,6 +54,13 @@ pub const Task = struct {
     updated: []const u8 = "",
     /// Project this task belongs to (git root folder name, or --project / ZTASK_PROJECT).
     project: []const u8 = "",
+    /// Who keeps this task up to date when it was not an agent:
+    /// "git:<worktree path>" = opened by `ztask scan` for uncommitted changes there.
+    source: []const u8 = "",
+    /// Stale reminders for this task, set by the user: "" (uncommitted-work tasks: daily,
+    /// others: none) | daily (in the once-a-day reminder when stale) | urgent (also nagged
+    /// every `urgent_every` while stale) | off (never).
+    remind: []const u8 = "",
     monday: Remote = .{},
 };
 
@@ -165,6 +173,30 @@ pub const Runtime = struct {
         /// when it last actually ran, and how that went
         last_run: []const u8 = "",
         last_result: []const u8 = "",
+    };
+};
+
+/// Git repos ztask has been used in, plus the git scan's state (`run/scan.json`, git-ignored:
+/// paths are this machine's).
+pub const ScanState = struct {
+    /// last time `ztask scan` ran (the schedule tick scans every `scan_every` minutes)
+    last_scan: []const u8 = "",
+    /// last time the once-a-day stale reminder went out
+    last_daily: []const u8 = "",
+    /// task id -> last time it was nagged as urgent
+    urgent_sent: std.json.ArrayHashMap([]const u8) = .{},
+    /// main working tree path -> project name
+    repos: std.json.ArrayHashMap([]const u8) = .{},
+    /// worktree path -> what the scan knows about its uncommitted changes
+    worktrees: std.json.ArrayHashMap(Dirty) = .{},
+
+    pub const Dirty = struct {
+        /// the task opened for it
+        task: []const u8 = "",
+        /// when the scan first saw it dirty
+        first_seen: []const u8 = "",
+        /// you cancelled its task: stay quiet until the tree is clean again
+        ignored: bool = false,
     };
 };
 
@@ -435,6 +467,15 @@ pub const Store = struct {
         try s.writeJson("run/schedule.json", r);
     }
 
+    pub fn loadScan(s: Store) !ScanState {
+        return (s.readJson(ScanState, "run/scan.json") catch return .{}) orelse .{};
+    }
+
+    pub fn saveScan(s: Store, st: ScanState) !void {
+        try s.dir.createDirPath(s.io, "run");
+        try s.writeJson("run/scan.json", st);
+    }
+
     pub fn loadSnapshot(s: Store, file_path: []const u8) !Snapshot {
         const bytes = try Io.Dir.cwd().readFileAlloc(s.io, file_path, s.arena, max_file);
         return std.json.parseFromSliceLeaky(Snapshot, s.arena, bytes, parse_opts);
@@ -448,6 +489,26 @@ pub fn idNumber(id: []const u8) u64 {
     var j = i;
     while (j < id.len and std.ascii.isDigit(id[j])) j += 1;
     return std.fmt.parseInt(u64, id[i..j], 10) catch 0;
+}
+
+/// "90", "90m", "2h", "1d" -> minutes.
+pub fn parseMinutes(s: []const u8) ?u64 {
+    if (s.len == 0) return null;
+    const unit: u64 = switch (s[s.len - 1]) {
+        'm' => 1,
+        'h' => 60,
+        'd' => 24 * 60,
+        else => 0,
+    };
+    const digits = if (unit == 0) s else s[0 .. s.len - 1];
+    const n = std.fmt.parseInt(u64, digits, 10) catch return null;
+    return n * (if (unit == 0) 1 else unit);
+}
+
+test "parseMinutes" {
+    try std.testing.expectEqual(@as(?u64, 120), parseMinutes("2h"));
+    try std.testing.expectEqual(@as(?u64, 45), parseMinutes("45"));
+    try std.testing.expect(parseMinutes("soon") == null);
 }
 
 /// Ids are derived from existing files (not a counter) so branches merge cleanly.
@@ -524,13 +585,59 @@ pub fn homeDir(arena: Allocator, env: *const std.process.Environ.Map, override: 
     return std.fs.path.join(arena, &.{ user_home, dir_name });
 }
 
-/// Project name for `dir`: the folder holding the nearest `.git`, else `dir`'s own name.
-pub fn detectProject(io: Io, arena: Allocator, dir: []const u8) ![]const u8 {
+/// Where `dir` sits in git: the working tree holding it and the repo's main working tree.
+pub const Repo = struct {
+    /// the working tree `dir` is in (a linked worktree, or the main one)
+    worktree: []const u8,
+    /// the main working tree (the repo itself); same as `worktree` outside linked worktrees
+    main: []const u8,
+    /// project name: the main working tree's folder name
+    project: []const u8,
+};
+
+/// The git working tree holding `dir` (null outside git). A linked worktree (`.git`
+/// is a file: `gitdir: <repo>/.git/worktrees/<name>`) belongs to its main repo, so
+/// every worktree of a repo is one project. Submodules keep their own name.
+pub fn findRepo(io: Io, arena: Allocator, dir: []const u8) !?Repo {
     var cur: ?[]const u8 = dir;
     while (cur) |d| : (cur = std.fs.path.dirname(d)) {
         const git = try std.fs.path.join(arena, &.{ d, ".git" });
-        if (Io.Dir.cwd().access(io, git, .{})) |_| return std.fs.path.basename(d) else |_| {}
+        const st = Io.Dir.cwd().statFile(io, git, .{}) catch continue;
+        if (st.kind == .directory) return .{ .worktree = d, .main = d, .project = std.fs.path.basename(d) };
+        const bytes = Io.Dir.cwd().readFileAlloc(io, git, arena, .limited(64 * 1024)) catch continue;
+        const main = mainOfGitFile(arena, d, bytes) catch null;
+        const m = main orelse d;
+        return .{ .worktree = d, .main = m, .project = projectName(m) };
     }
+    return null;
+}
+
+/// Main working tree of the linked worktree at `wt`, from its `.git` file (null = not a
+/// linked worktree, e.g. a submodule).
+fn mainOfGitFile(arena: Allocator, wt: []const u8, bytes: []const u8) !?[]const u8 {
+    const line = std.mem.trim(u8, std.mem.sliceTo(bytes, '\n'), " \r\t");
+    if (!std.mem.startsWith(u8, line, "gitdir:")) return null;
+    const raw = std.mem.trim(u8, line["gitdir:".len..], " \t");
+    const gitdir = try std.fs.path.resolve(arena, &.{ wt, raw });
+    // <common>/worktrees/<name>; <common> is <main>/.git, or a bare repo
+    const name_dir = std.fs.path.dirname(gitdir) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(name_dir), "worktrees")) return null;
+    const common = std.fs.path.dirname(name_dir) orelse return null;
+    if (std.mem.eql(u8, std.fs.path.basename(common), ".git")) return std.fs.path.dirname(common);
+    return common;
+}
+
+fn projectName(main: []const u8) []const u8 {
+    const base = std.fs.path.basename(main);
+    // bare repos are usually named <project>.git
+    if (base.len > 4 and std.mem.endsWith(u8, base, ".git")) return base[0 .. base.len - 4];
+    return base;
+}
+
+/// Project name for `dir`: the git repo's folder name (worktrees count as their main repo),
+/// else `dir`'s own name.
+pub fn detectProject(io: Io, arena: Allocator, dir: []const u8) ![]const u8 {
+    if (try findRepo(io, arena, dir)) |r| if (r.project.len > 0) return r.project;
     const base = std.fs.path.basename(dir);
     return if (base.len > 0) base else "default";
 }
@@ -559,6 +666,18 @@ test "parseIso round-trips formatIso" {
     try std.testing.expectEqual(@as(?u64, 1_764_270_000), parseIso(s));
     try std.testing.expectEqual(@as(?u64, 951_782_400), parseIso("2000-02-29T00:00:00Z"));
     try std.testing.expect(parseIso("yesterday") == null);
+}
+
+test "mainOfGitFile" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("/src/app", (try mainOfGitFile(a, "/wt/feat", "gitdir: /src/app/.git/worktrees/feat\n")).?);
+    try std.testing.expectEqualStrings("/src/app", (try mainOfGitFile(a, "/src/app-feat", "gitdir: ../app/.git/worktrees/app-feat")).?);
+    try std.testing.expectEqualStrings("/srv/app.git", (try mainOfGitFile(a, "/wt/x", "gitdir: /srv/app.git/worktrees/x")).?);
+    try std.testing.expectEqualStrings("app", projectName("/srv/app.git"));
+    // submodule: not a worktree
+    try std.testing.expect((try mainOfGitFile(a, "/src/app/lib", "gitdir: ../.git/modules/lib")) == null);
 }
 
 test "safeId" {

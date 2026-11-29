@@ -1,6 +1,6 @@
 ---
 name: ztask
-description: Keep the user up to date with what you plan to do and what you are doing right now, using the local ztask task manager (.ztask folder). Use at the start of any non-trivial work, whenever you change what you are working on, after each meaningful step, when blocked, when the user asks about status, progress, plans or their Monday.com tasks, when they ask for a digest of pending tasks or for something to run at a set time (daily digest, weekly PR, reminders), and when they ask for a handoff, proposal or update for their manager.
+description: Keep the user up to date with what you plan to do and what you are doing right now, using the local ztask task manager (.ztask folder). Use at the start of any non-trivial work, whenever you change what you are working on, after each meaningful step, when blocked, when the user asks about status, progress, plans or their Monday.com tasks, when they ask where they left work unfinished or uncommitted, when they ask for a digest of pending tasks or for something to run at a set time (daily digest, weekly PR, reminders), and when they ask for a handoff, proposal or update for their manager.
 ---
 
 # ztask: local task manager for you and the user
@@ -84,6 +84,14 @@ Resultado esperado: <outcome>
 
 ## Digests and schedules
 
+- "Where did I leave work unfinished?", "what is uncommitted?": `scan_repos` (`ztask scan`)
+  runs git status in every worktree of every repo ztask knows and keeps one task per dirty tree
+  (tag `uncommitted`). The schedule timer already runs it and sends the user one stale-work
+  reminder a day, so you do not need to schedule it. Every worktree of a repo is the same project: no
+  setup is needed per worktree.
+- Stale reminders belong to the user: they get at most one a day. Set `remind` on a task
+  (`daily`, `urgent`, `off`; `ztask update <task> --remind ..`) ONLY when the user asks you to.
+  Never mark anything `urgent` on your own.
 - "What is pending?", "send me a digest": `digest_tasks` (`ztask digest`) lists the titles of
   every open task; `push: true` (`--push`) also sends it to the user's phone/chat.
 - "Every day at 9, send me ...", "on Monday at 9, open a PR": `add_schedule`. For the digest,
