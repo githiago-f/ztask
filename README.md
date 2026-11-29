@@ -243,13 +243,13 @@ it pushes it to you, ready to copy. "Back" is the first tick after the machine w
 30 minutes or more, or the first tick of the day from `handoff_at` (default `09:00`) on.
 
 ```sh
-ztask manager add -t T-12 --to Samuel \
-  --intro 'queria propor uma tarefa que saiu da call "ARRUMEM O BANCO": criar um contrato validado entre os eventos da fila SQS e o manager-v2.' \
-  --why 'hoje o manager aceita qualquer mensagem das concessionárias sem conferir o formato. ...' \
+ztask manager add -t T-12 --to PO \
+  --intro 'queria propor uma tarefa que saiu da call "BO 1": criar um contrato validado entre os eventos da fila SQS e o manager-v2.' \
+  --why 'hoje o projeto aceita qualquer mensagem dos producers sem conferir o formato. ...' \
   --how 'Um schema (zod) para cada tipo de evento; A validação fica na entrada da fila; ...' \
   --outcome 'erros de formato aparecem na hora e com a origem identificada.'
 ztask manager list [--all]   # pending (and sent) handoffs
-ztask manager show H-1       # the text as Samuel will read it
+ztask manager show H-1       # the text as PO will read it
 ztask manager send [H-1]     # push now instead of waiting
 ```
 
