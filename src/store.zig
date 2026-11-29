@@ -672,9 +672,15 @@ test "mainOfGitFile" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    try std.testing.expectEqualStrings("/src/app", (try mainOfGitFile(a, "/wt/feat", "gitdir: /src/app/.git/worktrees/feat\n")).?);
-    try std.testing.expectEqualStrings("/src/app", (try mainOfGitFile(a, "/src/app-feat", "gitdir: ../app/.git/worktrees/app-feat")).?);
-    try std.testing.expectEqualStrings("/srv/app.git", (try mainOfGitFile(a, "/wt/x", "gitdir: /srv/app.git/worktrees/x")).?);
+    // paths come back in the host's own form (\src\app on Windows)
+    const native = struct {
+        fn f(al: Allocator, p: []const u8) ![]const u8 {
+            return std.fs.path.resolve(al, &.{p});
+        }
+    }.f;
+    try std.testing.expectEqualStrings(try native(a, "/src/app"), (try mainOfGitFile(a, "/wt/feat", "gitdir: /src/app/.git/worktrees/feat\n")).?);
+    try std.testing.expectEqualStrings(try native(a, "/src/app"), (try mainOfGitFile(a, "/src/app-feat", "gitdir: ../app/.git/worktrees/app-feat")).?);
+    try std.testing.expectEqualStrings(try native(a, "/srv/app.git"), (try mainOfGitFile(a, "/wt/x", "gitdir: /srv/app.git/worktrees/x")).?);
     try std.testing.expectEqualStrings("app", projectName("/srv/app.git"));
     // submodule: not a worktree
     try std.testing.expect((try mainOfGitFile(a, "/src/app/lib", "gitdir: ../.git/modules/lib")) == null);
