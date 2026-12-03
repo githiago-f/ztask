@@ -136,6 +136,21 @@ Major changes are pushed to every configured notifier: a task's status becoming
 logged, unless the agent sets `notify: true` on an `update_task` note (CLI: `--notify`).
 That sends an `attention` event, meant for "you need to do or decide something".
 
+Every notification follows a fixed template, so each kind always looks the same: a title, then
+one line per fact with an icon. Agents do not write notifications; the only text an agent
+writes that reaches you is a manager handoff and a `--notify` note.
+
+```
+T-14 BLOCKED · notes-mcp              guard: FAILED
+📋 task: Notifications via Slack       🏁 result: exit 1
+📝 reason: need a bot token            📜 script: ./guard.sh --check
+📁 repository: notes-mcp               📁 repository: dash
+🌳 worktree: /src/notes-mcp-slack      🌳 worktree: /src/dash
+🌿 branch: feat/slack                  🌿 branch: main
+👤 by: claude-code                     🔁 runs: */15 * * * * · 96×/day · run #12
+                                       💬 output: rollback needed
+```
+
 Each service is an adapter (`src/notify.zig`) that turns the same message into its own
 HTTP request. Secrets stay in environment variables. The config stores only their names,
 and they are read wherever ztask runs, so for the MCP server set them in the MCP client's
@@ -150,9 +165,11 @@ ztask notify add me --type telegram --token-env ZTASK_TELEGRAM_TOKEN --chat <cha
 # Slack: create an app with an incoming webhook (step by step: integrations/slack/README.md)
 ztask notify add team --type slack --webhook-env ZTASK_SLACK_WEBHOOK --events blocked,attention
 
-ztask notify list            # shows whether each one is ready (secret present)
+ztask notify list            # shows whether each one is ready (secret present), sends today
+ztask notify show phone      # the stored entry
 ztask notify test [<name>]   # sends a test message, reports each result
 ztask notify set phone --enabled false
+ztask notify set phone --max-per-day 200   # ntfy.sh limits requests a day; 0 = no cap
 ztask notify rm team
 ```
 
@@ -160,7 +177,8 @@ ztask notify rm team
 (default: all but `cancelled`). A notifier created with an explicit `--events` list does not get
 events added later (`unfinished`, `schedule`, `missed`, `handoff`) until you add them. Step-by-step Slack setup: [integrations/slack/README.md](integrations/slack/README.md).
 Notifiers are sent to in parallel and time out after 8 s. A failure prints a
-warning and never fails the task update.
+warning and never fails the task update. With `--max-per-day`, sends past the cap are skipped
+(with a warning) until the next UTC day; the counts are per machine, in `run/notify.json`.
 
 ### Unfinished work
 
@@ -243,6 +261,7 @@ ztask checkpoint "parser done; error recovery half written in src/parse.zig" \
   --next "finish recover(); run zig build test; then wire it into main" --files src/parse.zig
 ztask resume T-3        # latest checkpoint, git state compared to now, what was logged since
 ztask checkpoints [T-3] # list them
+ztask checkpoints show CP-4 | rm CP-4 | set CP-4 --next "..."
 ```
 
 `summary` and `next` default to the task's last note and plan. Agents use `checkpoint_task`
@@ -259,6 +278,12 @@ minute and about 20 s after boot, and each tick works out what came due since th
 When the machine (or WSL) was off, a missed job is **made up once** when it is back, and you
 get a `missed` notification listing every run that was lost.
 
+**A command is silent by default.** ztask does not push "done" after each run of a `--run`
+job: a script that has something to tell you sends its own message. Ask for pushes with
+`--notify-on failure` (only when it fails) or `--notify-on always`. A digest is always pushed,
+since that is its point. Runs of silent jobs missed while the machine was off are logged, not
+pushed. `schedule list` shows how often each job runs (`96×/day`) and its notify setting.
+
 ```sh
 ztask schedule add digest --at "daily 09:00" --digest          # pending task titles, every day
 ztask schedule add pr --at "mon 09:00" --dir ~/projects/api \
@@ -267,6 +292,8 @@ ztask schedule add call --at "2026-12-01 14:00" --run 'echo prepare the call'   
 ztask schedule install       # write + enable the systemd user timer (once)
 ztask schedule list          # next/last run, time zone, whether the timer is installed
 ztask schedule run pr        # run it now, by hand
+ztask schedule show pr
+ztask schedule set pr --at "tue 09:00" --notify-on failure   # change only what is given
 ztask schedule disable|enable|rm pr
 ```
 
@@ -301,6 +328,7 @@ ztask manager add -t T-12 --to PO \
 ztask manager list [--all]   # pending (and sent) handoffs
 ztask manager show H-1       # the text as PO will read it
 ztask manager send [H-1]     # push now instead of waiting
+ztask manager set H-1 --to Samuel --outcome "..." [--pending]   # edit; --pending sends it again
 ```
 
 It is rendered as `<to>, <intro>`, then `Por que importa: …`, then `Como pretendemos fazer:`
@@ -324,19 +352,25 @@ with the `--how` steps numbered (separate them with `;` or newlines), then `Resu
 | `task_history`  | `history [<task>] [-n N]`            | log |
 | `checkpoint_task` | `checkpoint [-t <task>] [<summary>] [--next ..] [--files a,b]` | record a handoff |
 | `resume_task`   | `resume [<task>]`                    | read the latest handoff and what happened since |
-| `list_checkpoints` | `checkpoints [<task>]`            | list handoffs |
+| `list_checkpoints` | `checkpoints [<task>]`, `checkpoints show <CP-n>` | list handoffs, show one (`id`) |
+| `update_checkpoint` | `checkpoints set <CP-n> [--summary --next --files]` | correct a checkpoint |
+| `remove_checkpoint` | `checkpoints rm <CP-n>`         | delete a checkpoint |
 | -               | `remind [--stale 2h] [--force] [--dry-run] [--no-checkpoint]` | push open work to your notifiers |
 | `scan_repos`    | `scan [--push] [--stale 2h] [--dry-run] [--add <folder>]` | uncommitted changes in every worktree of known repos: one task each, reminders |
+| -               | `scan repos`, `scan forget <folder>` | the watched repos, stop watching one |
 | `digest_tasks`  | `digest [--push]`                    | pending task titles now; `--push` sends them |
-| `run_schedule`  | `schedule run <name>`                | run a job now |
+| `run_schedule`  | `schedule run <name>`                | run a job now (pushed per its notify setting) |
 | `send_handoff`  | `manager send [<id>]`                | push a manager handoff now |
-| `add_schedule`  | `schedule add <name> --at "<when>" (--digest \| --run "<cmd>") [--dir] [--once] [--no-catch-up]` | run a job at set times, made up after downtime |
-| `list_schedules` | `schedule list`                     | jobs, next/last run, timer status |
+| `add_schedule`  | `schedule add <name> --at "<when>" (--digest \| --run "<cmd>") [--dir] [--once] [--no-catch-up] [--notify-on never\|failure\|always]` | run a job at set times, made up after downtime |
+| `update_schedule` | `schedule set <name> [--at --run --dir --notify-on --once\|--repeat --catch-up\|--no-catch-up --enabled]` | change a job |
+| `list_schedules` | `schedule list`, `schedule show <name>` | jobs, how often they run, notify, next/last run, timer status |
 | `remove_schedule` | `schedule rm <name>`               | delete a job |
 | -               | `schedule enable\|disable <name>`, `schedule tick [--dry-run]`, `schedule install [--uninstall]` | run by hand, the timer's tick, set up the timer |
 | `manager_handoff` | `manager add [-t <task>] --to <name> --intro .. --why .. --how "a; b" --outcome .. [--text ..]` | save a handoff for your manager |
 | `list_handoffs` | `manager list [--all]`, `manager show <id>` | pending handoffs, one's text |
-| -               | `manager rm <id>`                     | delete a handoff |
+| `update_handoff` | `manager set <id> [--to --intro --why --how --outcome --text -t --pending]` | change a handoff |
+| `remove_handoff` | `manager rm <id>`                    | delete a handoff |
+| -               | `notify add\|set\|show\|list\|rm\|test` | notifiers (CLI only: they hold your config) |
 | `init_tasks`    | `init`                               | create `.ztask/` |
 
 Statuses: `todo`, `planned`, `in_progress` (sets the current task), `blocked`, `done`, `cancelled`.

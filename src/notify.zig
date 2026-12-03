@@ -8,7 +8,8 @@
 //!   }
 //!
 //! Optional on every entry: "events": ["started","done","blocked","cancelled","attention","unfinished","schedule","missed","handoff"]
-//! (default: all but cancelled) and "enabled": false.
+//! (default: all but cancelled), "enabled": false, and "max_per_day": <n> (sends
+//! a day; ntfy.sh limits requests per day, counted in run/notify.json).
 //! Secrets (bot tokens, webhook URLs, ntfy access tokens) are never stored in
 //! the config, only the name of the environment variable that holds them;
 //! `url_env` / `webhook_env` / `token_env` are read at send time.
@@ -19,7 +20,8 @@
 //! for "the user has to do or decide something".
 //! `unfinished`: work was left open: an agent session ended with tasks still
 //! in progress, or `ztask remind` found stale in-progress/blocked tasks.
-//! `schedule`: a scheduled job ran (the pending-task digest, a command's result).
+//! `schedule`: a scheduled job ran and asked to be pushed (the digest always; a
+//! command only with `--notify failure|always`).
 //! `missed`: scheduled runs came due while the machine was off.
 //! `handoff`: a handoff for a manager, pushed to you when you are back at work.
 //!
@@ -65,7 +67,7 @@ pub const Event = enum {
         };
     }
 
-    fn verb(e: Event) []const u8 {
+    pub fn verb(e: Event) []const u8 {
         return switch (e) {
             .started => "started",
             .done => "done",
@@ -79,7 +81,7 @@ pub const Event = enum {
         };
     }
 
-    fn emoji(e: Event) []const u8 {
+    pub fn emoji(e: Event) []const u8 {
         return switch (e) {
             .started => "\u{25B6}\u{FE0F}",
             .done => "\u{2705}",
@@ -118,31 +120,64 @@ pub const Event = enum {
     }
 };
 
-/// What happened, independent of the channel.
+/// One line of a notification: an icon, a label and a value ("📁 repository: ztask").
+pub const Field = struct {
+    icon: []const u8,
+    label: []const u8,
+    value: []const u8,
+};
+
+/// What happened, independent of the channel. Every message is built by a
+/// template in `templates.zig`, so each kind always has the same shape: a title,
+/// list items, then labeled fields. `text` is the only free-form part and only
+/// the kinds a person or agent writes carry it (handoffs, attention notes).
 pub const Message = struct {
     event: Event,
-    project: []const u8,
-    task_id: []const u8,
-    task_title: []const u8,
-    /// the note that came with the change (block reason, what to decide, ...)
-    note: []const u8 = "",
-    by: []const u8 = "",
-    /// replaces the "<task> <verb> · <project>" headline (messages not about one task)
-    title: []const u8 = "",
+    /// "T-14 BLOCKED · notes-mcp" (no emoji: adapters add the event's icon)
+    title: []const u8,
+    /// written by a person or an agent (handoff text, what to decide); "" for template-only kinds
+    text: []const u8 = "",
+    /// list entries (pending tasks, open work, missed runs); may span lines
+    items: []const []const u8 = &.{},
+    fields: []const Field = &.{},
 
-    /// "T-14 BLOCKED · notes-mcp" (ASCII-safe, no emoji)
     pub fn headline(m: Message, arena: Allocator) ![]const u8 {
-        if (m.title.len > 0) return m.title;
-        return std.fmt.allocPrint(arena, "{s} {s} · {s}", .{ m.task_id, m.event.verb(), m.project });
+        _ = arena;
+        return m.title;
     }
 
-    /// Task title, then the note, then who did it.
+    /// Text, then "• item" lines, then "<icon> <label>: <value>" lines.
     pub fn body(m: Message, arena: Allocator) ![]const u8 {
         var out: Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
-        try w.writeAll(m.task_title);
-        if (m.note.len > 0) try w.print("\n{s}", .{m.note});
-        if (m.by.len > 0) try w.print("\n- {s}", .{m.by});
+        var first = true;
+        const sep = struct {
+            fn put(wr: *Io.Writer, f: *bool) !void {
+                if (!f.*) try wr.writeByte('\n');
+                f.* = false;
+            }
+        };
+        if (m.text.len > 0) {
+            try sep.put(w, &first);
+            try w.writeAll(m.text);
+            if (m.items.len > 0 or m.fields.len > 0) try w.writeByte('\n');
+        }
+        for (m.items) |item| {
+            try sep.put(w, &first);
+            try w.writeAll("\u{2022} ");
+            var lines = std.mem.splitScalar(u8, item, '\n');
+            var k: usize = 0;
+            while (lines.next()) |l| : (k += 1) {
+                if (k > 0) try w.writeAll("\n   ");
+                try w.writeAll(l);
+            }
+        }
+        if (m.items.len > 0 and m.fields.len > 0) try w.writeByte('\n');
+        for (m.fields) |f| {
+            if (f.value.len == 0) continue;
+            try sep.put(w, &first);
+            try w.print("{s} {s}: {s}", .{ f.icon, f.label, f.value });
+        }
         return out.written();
     }
 };
@@ -249,6 +284,8 @@ pub const Notifier = struct {
     adapter: Adapter,
     events: []const Event,
     enabled: bool = true,
+    /// at most this many sends a day (0 = no limit), counted in `Budget`
+    max_per_day: u32 = 0,
 
     pub fn wants(n: Notifier, e: Event) bool {
         return n.enabled and std.mem.findScalar(Event, n.events, e) != null;
@@ -300,7 +337,12 @@ pub fn fromConfig(arena: Allocator, name: []const u8, v: Value, env: ?Env) (Conf
         events = list.items;
     };
     const enabled = if (v.object.get("enabled")) |e| !(e == .bool and !e.bool) else true;
-    return .{ .name = name, .adapter = adapter, .events = events, .enabled = enabled };
+    const max: u32 = if (v.object.get("max_per_day")) |m| switch (m) {
+        .integer => |i| if (i > 0) @intCast(@min(i, std.math.maxInt(u32))) else 0,
+        .string => |t| std.fmt.parseInt(u32, t, 10) catch 0,
+        else => 0,
+    } else 0;
+    return .{ .name = name, .adapter = adapter, .events = events, .enabled = enabled, .max_per_day = max };
 }
 
 fn required(s: []const u8) ConfigError![]const u8 {
@@ -330,7 +372,30 @@ pub const Target = struct {
     only: []const u8 = "",
     /// ignore "events" and "enabled" (tests)
     force: bool = false,
+    /// today's send counts, for notifiers with max_per_day (null = no limits applied)
+    budget: ?*Budget = null,
 };
+
+/// Sends today per notifier. The caller loads it, sets `day`, and saves it after.
+pub const Budget = struct {
+    day: []const u8 = "",
+    sent: std.json.ArrayHashMap(u32) = .{},
+
+    fn used(b: *const Budget, name: []const u8) u32 {
+        return b.sent.map.get(name) orelse 0;
+    }
+};
+
+/// Would `dispatch` send anything for this event? (Lets callers skip gathering
+/// details, such as git state, for a message nobody receives.)
+pub fn anyWants(arena: Allocator, root: Value, env: ?Env, e: Event) bool {
+    const entries = config.section(root, section) orelse return false;
+    for (entries.keys(), entries.values()) |name, v| {
+        const n = fromConfig(arena, name, v, env) catch continue;
+        if (n.wants(e)) return true;
+    }
+    return false;
+}
 
 /// Send `m` to every notifier in `root` that wants `m.event`.
 /// Returns one outcome per notifier tried; never fails on delivery problems.
@@ -345,6 +410,10 @@ pub fn dispatch(io: Io, arena: Allocator, root: Value, env: ?Env, m: Message, ta
             continue;
         };
         if (!target.force and !n.wants(m.event)) continue;
+        if (target.budget) |b| if (n.max_per_day > 0 and b.used(name) >= n.max_per_day) {
+            try outcomes.append(arena, .{ .name = name, .err = "DailyLimitReached" });
+            continue;
+        };
         const req = n.adapter.request(arena, m) catch |err| {
             try outcomes.append(arena, .{ .name = name, .err = @errorName(err) });
             continue;
@@ -362,6 +431,10 @@ pub fn dispatch(io: Io, arena: Allocator, root: Value, env: ?Env, m: Message, ta
     sendAll(io, reqs.items, results);
     for (pending.items, results) |o, r| if (r) |e| {
         o.err = @errorName(e);
+    };
+    if (target.budget) |b| for (pending.items) |o| if (o.err == null) {
+        const gop = try b.sent.map.getOrPut(arena, o.name);
+        gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
     };
     return outcomes.items;
 }
@@ -442,7 +515,28 @@ pub fn writeFailures(w: *Io.Writer, outcomes: []const Outcome) !void {
 const testing = std.testing;
 
 fn testMsg(e: Event) Message {
-    return .{ .event = e, .project = "notes-mcp", .task_id = "T-14", .task_title = "Notifications <via> Slack & co", .note = "need a token", .by = "claude-code" };
+    return .{
+        .event = e,
+        .title = if (e == .blocked) "T-14 BLOCKED · notes-mcp" else if (e == .attention) "T-14 needs you · notes-mcp" else "T-14 done · notes-mcp",
+        .fields = &.{
+            .{ .icon = "\u{1F4CB}", .label = "task", .value = "Notifications <via> Slack & co" },
+            .{ .icon = "\u{1F4DD}", .label = "reason", .value = "need a token" },
+            .{ .icon = "\u{1F33F}", .label = "branch", .value = "" },
+        },
+    };
+}
+
+test "message body: text, items, fields; empty fields dropped" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const m: Message = .{ .event = .schedule, .title = "x", .text = "Hello", .items = &.{ "one", "two\nmore" }, .fields = &.{
+        .{ .icon = "A", .label = "repository", .value = "ztask" },
+        .{ .icon = "B", .label = "branch", .value = "" },
+    } };
+    try testing.expectEqualStrings("Hello\n\n\u{2022} one\n\u{2022} two\n   more\n\nA repository: ztask", try m.body(a));
+    const plain: Message = .{ .event = .done, .title = "x", .fields = &.{.{ .icon = "A", .label = "task", .value = "t" }} };
+    try testing.expectEqualStrings("A task: t", try plain.body(a));
 }
 
 test "status classification" {
@@ -513,4 +607,22 @@ test "config resolution" {
         \\{"type":"ntfy","url":"https://ntfy.sh/t","enabled":false}
     , .{});
     try testing.expect(!(try fromConfig(a, "p", off, &env)).wants(.done));
+    const capped = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"type":"ntfy","url":"https://ntfy.sh/t","max_per_day":3}
+    , .{});
+    try testing.expectEqual(@as(u32, 3), (try fromConfig(a, "p", capped, &env)).max_per_day);
+}
+
+test "daily limit skips a notifier without sending" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"notifiers":{"p":{"type":"ntfy","url":"https://ntfy.sh/t","max_per_day":2}}}
+    , .{});
+    var b: Budget = .{ .day = "2026-12-03" };
+    try b.sent.map.put(a, "p", 2);
+    const out = try dispatch(testing.io, a, root, null, testMsg(.done), .{ .budget = &b });
+    try testing.expectEqual(@as(usize, 1), out.len);
+    try testing.expectEqualStrings("DailyLimitReached", out[0].err.?);
 }

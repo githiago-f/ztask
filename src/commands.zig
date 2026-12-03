@@ -12,6 +12,7 @@ const store = @import("store.zig");
 const assets = @import("assets.zig");
 const config = @import("config.zig");
 const notify = @import("notify.zig");
+const templates = @import("templates.zig");
 const Task = store.Task;
 const Event = store.Event;
 const Status = store.Status;
@@ -513,15 +514,47 @@ pub fn update(app: *App, w: *Io.Writer, query: []const u8, opts: UpdateOptions) 
 
 /// Send a task event to the configured notifiers; only failures are reported.
 fn push(app: *App, w: *Io.Writer, t: Task, ev: notify.Event, note: []const u8) !void {
-    const outcomes = try notify.dispatch(app.io, app.arena, app.config_root, app.env, .{
-        .event = ev,
-        .project = t.project,
-        .task_id = t.id,
-        .task_title = t.title,
-        .note = note,
-        .by = app.by,
-    }, .{});
+    if (!notify.anyWants(app.arena, app.config_root, app.env, ev)) return;
+    const m = try templates.task(app.arena, ev, .{ .id = t.id, .title = t.title, .project = t.project }, try gitWhere(app, app.dir), note, app.by);
+    _ = try send(app, w, m);
+}
+
+/// Deliver a templated message to every notifier that wants it, within each
+/// notifier's daily limit (`max_per_day`). Failures are written to `w`.
+pub fn send(app: *App, w: *Io.Writer, m: notify.Message) ![]notify.Outcome {
+    return sendTo(app, w, m, .{});
+}
+
+pub fn sendTo(app: *App, w: *Io.Writer, m: notify.Message, target: notify.Target) ![]notify.Outcome {
+    var saved = try app.st.loadBudget();
+    const now_s: u64 = @intCast(@max(0, Io.Clock.real.now(app.io).toSeconds()));
+    const today = (try store.formatIso(app.arena, now_s))[0..10];
+    var b: notify.Budget = .{ .day = today };
+    if (std.mem.eql(u8, saved.day, today)) b.sent = saved.sent;
+    var t = target;
+    t.budget = &b;
+    const outcomes = try notify.dispatch(app.io, app.arena, app.config_root, app.env, m, t);
     try notify.writeFailures(w, outcomes);
+    var any = false;
+    for (outcomes) |o| if (o.err == null) {
+        any = true;
+    };
+    if (any) {
+        saved = .{ .day = today, .sent = b.sent };
+        app.st.saveBudget(saved) catch {};
+    }
+    return outcomes;
+}
+
+/// Repository, worktree and branch of `dir` (empty fields outside git).
+pub fn gitWhere(app: *App, dir: []const u8) !templates.Where {
+    if (dir.len == 0) return .{};
+    const r = (store.findRepo(app.io, app.arena, dir) catch null) orelse return .{};
+    return .{
+        .repo = std.fs.path.basename(r.main),
+        .worktree = r.worktree,
+        .branch = gitOut(app, r.worktree, &.{ "rev-parse", "--abbrev-ref", "HEAD" }),
+    };
 }
 
 // ------------------------------------------------------------------ notifiers
@@ -535,6 +568,8 @@ pub const NotifierOptions = struct {
     webhook_env: ?[]const u8 = null,
     events: ?[]const []const u8 = null,
     enabled: ?bool = null,
+    /// sends a day at most ("0" = no limit)
+    max_per_day: ?[]const u8 = null,
 };
 
 fn notifiersPtr(app: *App) !*std.json.Value {
@@ -581,6 +616,10 @@ pub fn notifierSet(app: *App, w: *Io.Writer, name: []const u8, o: NotifierOption
         try e.object.put(app.arena, "events", .{ .array = arr });
     }
     if (o.enabled) |b| try e.object.put(app.arena, "enabled", .{ .bool = b });
+    if (o.max_per_day) |m| {
+        const n = std.fmt.parseInt(u32, m, 10) catch return fail(w, "--max-per-day takes a number (0 = no limit)", .{});
+        if (n == 0) _ = e.object.orderedRemove("max_per_day") else try e.object.put(app.arena, "max_per_day", .{ .integer = n });
+    }
     // validate the shape (secrets may legitimately be missing in this shell)
     _ = notify.fromConfig(app.arena, name, e.*, app.env) catch |err| switch (err) {
         error.MissingSecret => try w.print("note: the secret's environment variable is not set in this shell; set it where ztask/the MCP server runs\n", .{}),
@@ -607,10 +646,26 @@ pub fn notifierList(app: *App, w: *Io.Writer, only: []const u8) Error!void {
         if (n) |ok| {
             try w.writeAll("  events=");
             for (ok.events, 0..) |ev, i| try w.print("{s}{t}", .{ if (i > 0) "," else "", ev });
+            if (ok.max_per_day > 0) {
+                const b = try app.st.loadBudget();
+                const now_s: u64 = @intCast(@max(0, Io.Clock.real.now(app.io).toSeconds()));
+                const today = (try store.formatIso(app.arena, now_s))[0..10];
+                const used: u32 = if (std.mem.eql(u8, b.day, today)) b.sent.map.get(name) orelse 0 else 0;
+                try w.print("  limit={d}/day (sent today: {d})", .{ ok.max_per_day, used });
+            }
             if (!ok.enabled) try w.writeAll("  (disabled)");
             try w.writeAll("  ready\n");
         } else |err| try w.print("  NOT READY: {t}\n", .{err});
     }
+}
+
+/// `ztask notify show <name>`: the stored entry (secrets are only env-var names).
+pub fn notifierShow(app: *App, w: *Io.Writer, name: []const u8) Error!void {
+    const entries = config.section(app.config_root, notify.section) orelse return fail(w, "no notifier \"{s}\"", .{name});
+    const v = entries.get(name) orelse return fail(w, "no notifier \"{s}\" (ztask notify list)", .{name});
+    try notifierList(app, w, name);
+    try std.json.Stringify.value(v, .{ .whitespace = .indent_2 }, w);
+    try w.writeByte('\n');
 }
 
 pub fn notifierRemove(app: *App, w: *Io.Writer, name: []const u8) Error!void {
@@ -622,14 +677,8 @@ pub fn notifierRemove(app: *App, w: *Io.Writer, name: []const u8) Error!void {
 
 /// Send a test message to one notifier (or all), reporting each result.
 pub fn notifierTest(app: *App, w: *Io.Writer, name: []const u8) Error!void {
-    const outcomes = try notify.dispatch(app.io, app.arena, app.config_root, app.env, .{
-        .event = .attention,
-        .project = app.project,
-        .task_id = "ztask",
-        .task_title = "Test notification",
-        .note = "If you can read this, ztask can reach you here.",
-        .by = app.by,
-    }, .{ .only = name, .force = true });
+    var sink: Io.Writer.Allocating = .init(app.arena);
+    const outcomes = try sendTo(app, &sink.writer, try templates.testMessage(app.arena, app.project, app.by), .{ .only = name, .force = true });
     if (outcomes.len == 0) return fail(w, "{s}", .{if (name.len > 0) "no such notifier" else "no notifiers configured"});
     for (outcomes) |o| if (o.err) |e| try w.print("  {s}: FAILED {s}\n", .{ o.name, e }) else try w.print("  {s}: sent\n", .{o.name});
 }
@@ -1064,6 +1113,53 @@ pub fn resumeTask(app: *App, w: *Io.Writer, query: []const u8) Error!void {
 }
 
 /// `ztask checkpoints [<task>]`
+fn findCheckpoint(app: *App, w: *Io.Writer, id: []const u8) Error!store.Checkpoint {
+    if (id.len == 0) return fail(w, "which checkpoint? (ztask checkpoints)", .{});
+    const digits = for (id) |ch| {
+        if (!std.ascii.isDigit(ch)) break false;
+    } else true;
+    if (!std.ascii.startsWithIgnoreCase(id, "CP-") and !digits)
+        return fail(w, "\"{s}\" is not a checkpoint id (CP-3)", .{id});
+    const n = store.idNumber(id);
+    for (try app.st.loadCheckpoints()) |c| if (store.idNumber(c.id) == n) return c;
+    return fail(w, "no checkpoint {s} (ztask checkpoints -A)", .{id});
+}
+
+/// `ztask checkpoints show <CP-n>`
+pub fn showCheckpoint(app: *App, w: *Io.Writer, id: []const u8) Error!void {
+    const c = try findCheckpoint(app, w, id);
+    try writeCheckpoint(app, w, c, false);
+    try w.writeByte('\n');
+}
+
+pub const CheckpointEdit = struct {
+    summary: ?[]const u8 = null,
+    next: ?[]const u8 = null,
+    files: ?[]const []const u8 = null,
+};
+
+/// `ztask checkpoints set <CP-n> [--summary ..] [--next ..] [--files a,b]`: correct a checkpoint.
+pub fn updateCheckpoint(app: *App, w: *Io.Writer, id: []const u8, e: CheckpointEdit) Error!void {
+    var c = try findCheckpoint(app, w, id);
+    if (e.summary == null and e.next == null and e.files == null) return fail(w, "nothing to change: give --summary, --next and/or --files", .{});
+    if (e.summary) |v| c.summary = v;
+    if (e.next) |v| c.next = v;
+    if (e.files) |v| c.files = v;
+    try app.st.saveCheckpoint(c);
+    try app.log(c.task, "checkpoint", try std.fmt.allocPrint(app.arena, "{s} edited", .{c.id}));
+    try w.print("Updated checkpoint {s}\n\n", .{c.id});
+    try writeCheckpoint(app, w, c, false);
+    try w.writeByte('\n');
+}
+
+/// `ztask checkpoints rm <CP-n>`
+pub fn removeCheckpoint(app: *App, w: *Io.Writer, id: []const u8) Error!void {
+    const c = try findCheckpoint(app, w, id);
+    try app.st.deleteCheckpoint(c.id);
+    try app.log(c.task, "checkpoint", try std.fmt.allocPrint(app.arena, "{s} removed", .{c.id}));
+    try w.print("Removed checkpoint {s} (of {s})\n", .{ c.id, c.task });
+}
+
 pub fn listCheckpoints(app: *App, w: *Io.Writer, query: []const u8) Error!void {
     const only: []const u8 = if (query.len > 0) (try resolve(app, w, query)).id else "";
     var n: usize = 0;
@@ -1151,44 +1247,35 @@ pub fn remind(app: *App, w: *Io.Writer, opts: RemindOptions) Error!void {
     }
 
     const cps = try app.st.loadCheckpoints();
-    var body: Io.Writer.Allocating = .init(app.arena);
-    const bw = &body.writer;
-    for (open.items[0..@min(open.items.len, 10)], 0..) |t, i| {
-        if (i > 0) try bw.writeByte('\n');
-        try bw.print("{s} [{t}] {s}", .{ t.id, t.status, t.title });
-        if (app.all_projects or opts.tasks != null) if (!std.mem.eql(u8, t.project, app.project)) try bw.print(" @{s}", .{t.project});
-        if (latestCheckpoint(cps, t.id)) |c| {
-            if (c.next.len > 0) try bw.print("\n  next: {s}", .{firstLine(c.next)});
-            try bw.print("\n  resume: ztask resume {s} ({s})", .{ t.id, c.id });
-        } else if (lastEvent(events, t.id, &.{"plan"})) |e| {
-            try bw.print("\n  next: {s}", .{firstLine(e.msg)});
-        } else if (t.status == .blocked) if (lastEvent(events, t.id, &.{"note"})) |e| {
-            try bw.print("\n  why: {s}", .{firstLine(e.msg)});
+    var open_items: std.ArrayList(templates.OpenTask) = .empty;
+    for (open.items[0..@min(open.items.len, 10)]) |t| {
+        var item: templates.OpenTask = .{ .id = t.id, .status = @tagName(t.status), .title = t.title };
+        if (app.all_projects or opts.tasks != null) if (!std.mem.eql(u8, t.project, app.project)) {
+            item.project = t.project;
         };
+        if (latestCheckpoint(cps, t.id)) |c| {
+            item.next = firstLine(c.next);
+            item.checkpoint = c.id;
+        } else if (lastEvent(events, t.id, &.{"plan"})) |e| {
+            item.next = firstLine(e.msg);
+        } else if (t.status == .blocked) if (lastEvent(events, t.id, &.{"note"})) |e| {
+            item.why = firstLine(e.msg);
+        };
+        try open_items.append(app.arena, item);
     }
-    if (open.items.len > 10) try bw.print("\n... and {d} more (ztask now)", .{open.items.len - 10});
-
-    const title = try std.fmt.allocPrint(app.arena, "{s}{d} open task(s) left", .{
-        if (opts.reason.len > 0) try std.fmt.allocPrint(app.arena, "{s}: ", .{opts.reason}) else "", open.items.len,
-    });
-    try w.print("{s}\n{s}\n", .{ title, body.written() });
+    const msg = try templates.unfinished(app.arena, opts.reason, open_items.items, open.items.len -| 10, if (opts.tasks != null) try gitWhere(app, app.dir) else .{});
+    try w.print("{s}\n{s}\n", .{ msg.title, try msg.body(app.arena) });
     if (opts.dry_run) return w.writeAll("(dry run: nothing sent)\n");
     if (!opts.push) return;
 
-    const outcomes = try notify.dispatch(app.io, app.arena, app.config_root, app.env, .{
-        .event = .unfinished,
-        .project = if (app.all_projects) "all projects" else app.project,
-        .task_id = if (open.items.len == 1) open.items[0].id else "work",
-        .task_title = title,
-        .note = body.written(),
-        .by = app.by,
-    }, .{});
+    var sink: Io.Writer.Allocating = .init(app.arena);
+    const outcomes = try send(app, &sink.writer, msg);
     if (outcomes.len == 0) return w.writeAll("No notifier wants `unfinished` events (ztask notify add ...).\n");
     var sent: usize = 0;
     for (outcomes) |o| if (o.err == null) {
         sent += 1;
     };
-    try notify.writeFailures(w, outcomes);
+    try w.writeAll(sink.written());
     try w.print("Sent to {d} of {d} notifier(s).\n", .{ sent, outcomes.len });
     if (sent == 0) return;
     for (open.items) |t| try st.reminded.map.put(app.arena, t.id, ts_now);

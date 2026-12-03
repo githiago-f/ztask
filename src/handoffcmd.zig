@@ -23,7 +23,7 @@ const Allocator = std.mem.Allocator;
 const cmd = @import("commands.zig");
 const store = @import("store.zig");
 const config = @import("config.zig");
-const notify = @import("notify.zig");
+const templates = @import("templates.zig");
 const sched = @import("schedule.zig");
 const App = cmd.App;
 const Error = cmd.Error;
@@ -152,6 +152,51 @@ fn find(app: *App, w: *Io.Writer, id_in: []const u8) Error!store.Handoff {
     return fail(w, "no handoff {s} (ztask manager list --all)", .{id_in});
 }
 
+pub const EditOptions = struct {
+    task: ?[]const u8 = null,
+    to: ?[]const u8 = null,
+    intro: ?[]const u8 = null,
+    why: ?[]const u8 = null,
+    how: ?[]const []const u8 = null,
+    outcome: ?[]const u8 = null,
+    text: ?[]const u8 = null,
+    /// send it again when you are back at work (after it was sent)
+    pending: bool = false,
+};
+
+/// `ztask manager set <id> [--to ..] [--intro ..] ...`: change a handoff; only the given fields.
+pub fn update(app: *App, w: *Io.Writer, id: []const u8, o: EditOptions) Error!void {
+    var h = try find(app, w, id);
+    var changed = false;
+    if (o.task) |q| {
+        if (q.len == 0) {
+            h.task = "";
+        } else {
+            const t = try cmd.resolve(app, w, q);
+            h.task = t.id;
+            h.project = t.project;
+        }
+        changed = true;
+    }
+    inline for (.{ "to", "intro", "why", "outcome", "text" }) |f| if (@field(o, f)) |v| {
+        @field(h, f) = v;
+        changed = true;
+    };
+    if (o.how) |v| {
+        h.how = v;
+        changed = true;
+    }
+    if (o.pending and h.delivered.len > 0) {
+        h.delivered = "";
+        changed = true;
+    }
+    if (!changed) return fail(w, "nothing to change: give --to, --intro, --why, --how, --outcome, --text, -t <task> or --pending", .{});
+    if (h.text.len == 0 and h.intro.len == 0) return fail(w, "a handoff needs --intro or --text", .{});
+    try app.st.saveHandoff(h);
+    try app.log(h.task, "handoff", try std.fmt.allocPrint(app.arena, "{s} edited", .{h.id}));
+    try w.print("Updated handoff {s} ({s})\n\n{s}\n", .{ h.id, if (h.delivered.len > 0) "already sent; --pending sends it again" else "pending", try render(app.arena, h, Labels.load(app)) });
+}
+
 pub fn remove(app: *App, w: *Io.Writer, id: []const u8) Error!void {
     const h = try find(app, w, id);
     try app.st.deleteHandoff(h.id);
@@ -168,14 +213,7 @@ pub fn send(app: *App, w: *Io.Writer, id: []const u8, reason: []const u8) Error!
     } else for (try app.st.loadHandoffs()) |h| if (h.delivered.len == 0) try todo.append(app.arena, h);
     var sent: usize = 0;
     for (todo.items) |h| {
-        const outcomes = try notify.dispatch(app.io, app.arena, app.config_root, app.env, .{
-            .event = .handoff,
-            .project = h.project,
-            .task_id = h.id,
-            .task_title = try render(app.arena, h, labels),
-            .title = try headline(app.arena, h),
-        }, .{});
-        try notify.writeFailures(w, outcomes);
+        const outcomes = try cmd.send(app, w, try templates.handoff(app.arena, try headline(app.arena, h), try render(app.arena, h, labels), h.task, h.project, .{}));
         var ok = false;
         for (outcomes) |o| if (o.err == null) {
             ok = true;

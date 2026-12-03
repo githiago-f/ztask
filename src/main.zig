@@ -43,6 +43,7 @@ const usage =
     \\                                   summary/next default to the last note/plan
     \\  resume [<task>]                  the handoff brief: latest checkpoint + what happened since
     \\  checkpoints [<task>]             list checkpoints
+    \\  checkpoints show <CP-n> | rm <CP-n> | set <CP-n> [--summary ..] [--next ..] [--files a,b]
     \\  remind [--stale 2h] [--force] [--dry-run] [--no-checkpoint]
     \\                                   push open in_progress/blocked work to your notifiers
     \\                                   (once per task until it moves; for cron / agent hooks)
@@ -58,6 +59,7 @@ const usage =
     \\                                   also nags every urgent_every (1h); `--remind off` silences.
     \\                                   --push sends now. scan_every (minutes) sets the timer's pace;
     \\                                   `config set scan off` stops automatic scans
+    \\  scan repos | forget <folder>     the repos the scan watches / stop watching one
     \\
     \\  digest [--push]                  pending task titles (every project; --project to narrow);
     \\                                   --push also sends them to your notifiers
@@ -65,16 +67,23 @@ const usage =
     \\Schedules  (a systemd user timer ticks every minute + at boot; runs missed while the machine
     \\            was off are made up once and reported)
     \\  schedule add <name> --at "<when>" (--digest | --run "<shell command>") [--dir <folder>]
-    \\               [--once] [--no-catch-up] [--replace]
+    \\               [--once] [--no-catch-up] [--notify-on never|failure|always] [--replace]
+    \\                                   --notify-on: when a run is pushed to you. Default: a digest
+    \\                                   always (that is its point), a command NEVER (a script that
+    \\                                   wants to tell you something sends its own message)
     \\                                   <when>: "09:00", "daily|weekdays|weekends|mon,wed 09:00",
     \\                                   "2026-12-01 09:00" (once), @hourly/@daily/@weekly, 5-field cron
-    \\  schedule list | rm <name> | enable <name> | disable <name> | run <name>
+    \\  schedule set <name> [--at ..] [--run ..] [--dir] [--notify-on ..] [--once|--repeat]
+    \\               [--catch-up|--no-catch-up] [--enabled true|false]   change only what is given
+    \\  schedule list | show <name> | rm <name> | enable <name> | disable <name> | run <name>
     \\  schedule install [--uninstall] [--dry-run]   set up the timer (once)
     \\  schedule tick [--dry-run]        what the timer runs
     \\
     \\Handoffs for managers   (pushed to you when you are back at work, ready to forward)
     \\  manager add [-t <task>] --to <name> --intro <opening> [--why ..] [--how "step; step"]
     \\              [--outcome ..] [--text <whole message>]
+    \\  manager set <id> [--to ..] [--intro ..] [--why ..] [--how ..] [--outcome ..] [--text ..]
+    \\              [-t <task>] [--pending]   change a handoff (--pending: send it again)
     \\  manager list [--all] | show <id> | send [<id>] | rm <id>
     \\
     \\Monday (read-only)
@@ -101,7 +110,11 @@ const usage =
     \\  notify add|set <name> --type slack    --webhook-env VAR
     \\                  [--events started,done,blocked,cancelled,attention,unfinished,
     \\                           schedule,missed,handoff] [--enabled true|false]
-    \\  notify list | rm <name> | test [<name>]
+    \\                  [--max-per-day <n>]   cap sends a day (ntfy.sh limits requests; 0 = no cap)
+    \\  notify list | show <name> | rm <name> | test [<name>]
+    \\                                   every notification follows a fixed template: title, then
+    \\                                   icon lines (task, repository, worktree, branch, script, runs);
+    \\                                   only handoffs and --notify notes carry text an agent wrote
     \\                                   secrets stay in env vars; config stores only their names
     \\
     \\Projects
@@ -128,6 +141,7 @@ const Args = struct {
         "--type",  "--url-env", "--chat", "--webhook-env", "--events", "--enabled",
         "--summary", "--next", "--files", "--stale", "--add", "--remind",
         "--at",    "--run", "--to", "--intro", "--why", "--how", "--outcome", "--text",
+        "--notify-on", "--max-per-day", "--forget",
     };
 
     fn parse(arena: Allocator, raw: []const []const u8) !Args {
@@ -391,7 +405,18 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
         .files = try args.list(arena, &.{"--files"}) orelse &.{},
     });
     if (C.is(command, &.{ "resume", "takeoff", "pickup" })) return cmd.resumeTask(app, w, if (task.len > 0) task else args.pos(0));
-    if (C.is(command, &.{"checkpoints"})) return cmd.listCheckpoints(app, w, if (task.len > 0) task else args.pos(0));
+    if (C.is(command, &.{"checkpoints"})) {
+        const sub = args.pos(0);
+        if (C.is(sub, &.{"show"})) return cmd.showCheckpoint(app, w, args.pos(1));
+        if (C.is(sub, &.{ "rm", "remove" })) return cmd.removeCheckpoint(app, w, args.pos(1));
+        if (C.is(sub, &.{ "set", "edit" })) return cmd.updateCheckpoint(app, w, args.pos(1), .{
+            .summary = args.opt(&.{"--summary"}),
+            .next = args.opt(&.{"--next"}),
+            .files = try args.list(arena, &.{"--files"}),
+        });
+        if (C.is(sub, &.{ "list", "ls" })) return cmd.listCheckpoints(app, w, if (task.len > 0) task else args.pos(1));
+        return cmd.listCheckpoints(app, w, if (task.len > 0) task else sub);
+    }
     if (C.is(command, &.{ "remind", "unfinished" })) {
         const stale = args.get(&.{"--stale"});
         return cmd.remind(app, w, .{
@@ -402,6 +427,8 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
         });
     }
     if (C.is(command, &.{"scan"})) {
+        if (C.is(args.pos(0), &.{"repos"})) return scan.listRepos(app, w);
+        if (C.is(args.pos(0), &.{"forget"})) return scan.forgetRepo(app, w, if (args.pos(1).len > 0) try std.fs.path.resolve(arena, &.{ ctx.project_dir, args.pos(1) }) else "");
         const stale = args.get(&.{"--stale"});
         return scan.scan(app, w, .{
             .push = args.flag("--push"),
@@ -415,7 +442,18 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
         const sub = if (args.pos(0).len > 0) args.pos(0) else "list";
         const name = args.pos(1);
         if (C.is(sub, &.{ "list", "ls" })) return schedcmd.list(app, w);
-        if (C.is(sub, &.{ "add", "set" })) return schedcmd.add(app, w, name, .{
+        if (C.is(sub, &.{"show"})) return schedcmd.show(app, w, name);
+        if (C.is(sub, &.{ "set", "edit" })) return schedcmd.update(app, w, name, .{
+            .when = args.opt(&.{"--at"}),
+            .command = args.opt(&.{"--run"}),
+            .dir = if (args.opt(&.{"--dir"}) != null) ctx.project_dir else null,
+            .project = args.opt(&.{"--project"}),
+            .notify = args.opt(&.{"--notify-on"}),
+            .once = if (args.flag("--once")) true else if (args.flag("--repeat")) false else null,
+            .catch_up = if (args.flag("--catch-up")) true else if (args.flag("--no-catch-up")) false else null,
+            .enabled = if (args.opt(&.{"--enabled"})) |e| std.mem.eql(u8, e, "true") else null,
+        });
+        if (C.is(sub, &.{"add"})) return schedcmd.add(app, w, name, .{
             .when = args.get(&.{"--at"}),
             .command = args.get(&.{"--run"}),
             .digest = args.flag("--digest"),
@@ -423,7 +461,8 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
             .project = args.get(&.{"--project"}),
             .once = args.flag("--once"),
             .catch_up = !args.flag("--no-catch-up"),
-            .replace = args.flag("--replace") or std.mem.eql(u8, sub, "set"),
+            .notify = args.get(&.{"--notify-on"}),
+            .replace = args.flag("--replace"),
         });
         if (C.is(sub, &.{ "rm", "remove" })) return schedcmd.remove(app, w, name);
         if (C.is(sub, &.{"enable"})) return schedcmd.setEnabled(app, w, name, true);
@@ -431,7 +470,7 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
         if (C.is(sub, &.{"run"})) return schedcmd.runNow(app, w, name);
         if (C.is(sub, &.{"tick"})) return schedcmd.tick(app, w, .{ .dry_run = args.flag("--dry-run") });
         if (C.is(sub, &.{"install"})) return schedcmd.install(app, w, .{ .uninstall = args.flag("--uninstall"), .dry_run = args.flag("--dry-run") });
-        return cmd.fail(w, "usage: ztask schedule <add|list|rm|enable|disable|run|tick|install> [name] [options] (see `ztask help`)", .{});
+        return cmd.fail(w, "usage: ztask schedule <add|set|show|list|rm|enable|disable|run|tick|install> [name] [options] (see `ztask help`)", .{});
     }
     if (C.is(command, &.{ "manager", "managers", "mgr" })) {
         const sub = if (args.pos(0).len > 0) args.pos(0) else "list";
@@ -446,12 +485,22 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
             .text = args.get(&.{"--text"}),
         });
         if (C.is(sub, &.{"show"})) return handoffcmd.show(app, w, args.pos(1));
+        if (C.is(sub, &.{ "set", "edit" })) return handoffcmd.update(app, w, args.pos(1), .{
+            .task = args.opt(&.{ "-t", "--task" }),
+            .to = args.opt(&.{"--to"}),
+            .intro = args.opt(&.{"--intro"}),
+            .why = args.opt(&.{"--why"}),
+            .how = if (args.opt(&.{"--how"})) |h| try handoffcmd.splitSteps(arena, h) else null,
+            .outcome = args.opt(&.{"--outcome"}),
+            .text = args.opt(&.{"--text"}),
+            .pending = args.flag("--pending"),
+        });
         if (C.is(sub, &.{ "rm", "remove" })) return handoffcmd.remove(app, w, args.pos(1));
         if (C.is(sub, &.{"send"})) {
             _ = try handoffcmd.send(app, w, args.pos(1), "sent by hand");
             return;
         }
-        return cmd.fail(w, "usage: ztask manager <add|list|show|send|rm> [id] [options] (see `ztask help`)", .{});
+        return cmd.fail(w, "usage: ztask manager <add|set|list|show|send|rm> [id] [options] (see `ztask help`)", .{});
     }
     if (C.is(command, &.{ "account", "team", "profile" })) return manage(app, w, arena, command, args);
     if (C.is(command, &.{"config"})) {
@@ -468,6 +517,7 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
         const name = args.pos(1);
         if (C.is(sub, &.{ "list", "ls" })) return cmd.notifierList(app, w, "");
         if (C.is(sub, &.{ "rm", "remove" })) return cmd.notifierRemove(app, w, name);
+        if (C.is(sub, &.{"show"})) return cmd.notifierShow(app, w, name);
         if (C.is(sub, &.{"test"})) return cmd.notifierTest(app, w, name);
         if (C.is(sub, &.{ "add", "set" })) return cmd.notifierSet(app, w, name, .{
             .type = args.opt(&.{"--type"}),
@@ -478,8 +528,9 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
             .webhook_env = args.opt(&.{"--webhook-env"}),
             .events = try args.list(arena, &.{"--events"}),
             .enabled = if (args.opt(&.{"--enabled"})) |e| std.mem.eql(u8, e, "true") else null,
+            .max_per_day = args.opt(&.{"--max-per-day"}),
         }, std.mem.eql(u8, sub, "add"));
-        return cmd.fail(w, "usage: ztask notify <add|set|list|rm|test> [name] [options] (see `ztask help`)", .{});
+        return cmd.fail(w, "usage: ztask notify <add|set|show|list|rm|test> [name] [options] (see `ztask help`)", .{});
     }
     if (C.is(command, &.{"projects"})) return cmd.projects(app, w);
     if (C.is(command, &.{"migrate"})) {
@@ -555,4 +606,5 @@ test {
     _ = schedcmd;
     _ = handoffcmd;
     _ = scan;
+    _ = @import("templates.zig");
 }

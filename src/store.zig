@@ -131,6 +131,10 @@ pub const Job = struct {
     /// a run missed while the machine was off is made up (once) when it is back;
     /// false = only report it
     catch_up: bool = true,
+    /// when a run is pushed to the notifiers: never | failure | always.
+    /// "" = the kind's default (digest: always, the digest is the point; run: never,
+    /// a script that wants to tell you something sends its own message)
+    notify: []const u8 = "",
     enabled: bool = true,
     created: []const u8 = "",
     by: []const u8 = "",
@@ -173,7 +177,17 @@ pub const Runtime = struct {
         /// when it last actually ran, and how that went
         last_run: []const u8 = "",
         last_result: []const u8 = "",
+        /// how many times it has run on this machine
+        runs: u64 = 0,
     };
+};
+
+/// Notifications sent today per notifier (`run/notify.json`, git-ignored), for
+/// notifiers with `max_per_day` (ntfy.sh limits requests per day).
+pub const NotifyBudget = struct {
+    /// UTC date the counts are for, YYYY-MM-DD
+    day: []const u8 = "",
+    sent: std.json.ArrayHashMap(u32) = .{},
 };
 
 /// Git repos ztask has been used in, plus the git scan's state (`run/scan.json`, git-ignored:
@@ -351,6 +365,10 @@ pub const Store = struct {
         try s.writeJson(try std.fmt.allocPrint(s.arena, "checkpoints/{s}.json", .{try safeId(s.arena, c.id)}), c);
     }
 
+    pub fn deleteCheckpoint(s: Store, id: []const u8) !void {
+        try s.dir.deleteFile(s.io, try std.fmt.allocPrint(s.arena, "checkpoints/{s}.json", .{try safeId(s.arena, id)}));
+    }
+
     /// All checkpoints, oldest first.
     pub fn loadCheckpoints(s: Store) ![]Checkpoint {
         var list: std.ArrayList(Checkpoint) = .empty;
@@ -465,6 +483,15 @@ pub const Store = struct {
     pub fn saveRuntime(s: Store, r: Runtime) !void {
         try s.dir.createDirPath(s.io, "run");
         try s.writeJson("run/schedule.json", r);
+    }
+
+    pub fn loadBudget(s: Store) !NotifyBudget {
+        return (s.readJson(NotifyBudget, "run/notify.json") catch return .{}) orelse .{};
+    }
+
+    pub fn saveBudget(s: Store, b: NotifyBudget) !void {
+        try s.dir.createDirPath(s.io, "run");
+        try s.writeJson("run/notify.json", b);
     }
 
     pub fn loadScan(s: Store) !ScanState {

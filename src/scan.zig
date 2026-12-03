@@ -20,7 +20,7 @@ const Allocator = std.mem.Allocator;
 const cmd = @import("commands.zig");
 const store = @import("store.zig");
 const config = @import("config.zig");
-const notify = @import("notify.zig");
+const templates = @import("templates.zig");
 const App = cmd.App;
 const Error = cmd.Error;
 const Task = store.Task;
@@ -486,29 +486,18 @@ fn remindStale(app: *App, w: *Io.Writer, ss: *store.ScanState, items: []const St
     if (!daily_due) try w.print("Next daily reminder in {s}.\n", .{try ago(app.arena, every_s -| (now -| last_daily.?))});
     if (o.dry_run or !(o.push or o.auto) or send.items.len == 0) return;
 
-    var body: Io.Writer.Allocating = .init(app.arena);
-    const bw = &body.writer;
-    for (send.items[0..@min(send.items.len, 10)], 0..) |x, i| {
-        if (i > 0) try bw.writeByte('\n');
-        try bw.print("{s}{s}, untouched for {s}", .{ if (x.urgent) "URGENT " else "", x.what, try ago(app.arena, x.idle) });
-        if (x.task.len > 0) try bw.print(" ({s})", .{x.task});
-        if (x.path.len > 0) try bw.print("\n  {s}", .{x.path});
-    }
-    if (send.items.len > 10) try bw.print("\n... and {d} more (ztask scan)", .{send.items.len - 10});
-    const title = if (daily_due)
-        try std.fmt.allocPrint(app.arena, "Stale work: {d} item(s)", .{send.items.len})
-    else
-        try std.fmt.allocPrint(app.arena, "Urgent and stale: {d} item(s)", .{send.items.len});
-    const outcomes = try notify.dispatch(app.io, app.arena, app.config_root, app.env, .{
-        .event = .unfinished,
-        .project = if (send.items.len == 1) send.items[0].project else "stale work",
-        .task_id = if (send.items.len == 1 and send.items[0].task.len > 0) send.items[0].task else "scan",
-        .task_title = title,
-        .note = body.written(),
-        .by = author,
-    }, .{});
+    var list: std.ArrayList(templates.StaleItem) = .empty;
+    for (send.items[0..@min(send.items.len, 10)]) |x| try list.append(app.arena, .{
+        .what = x.what,
+        .idle = try ago(app.arena, x.idle),
+        .urgent = x.urgent,
+        .task = x.task,
+        .where = .{ .repo = if (x.path.len > 0) x.project else "", .worktree = x.path },
+    });
+    const msg = try templates.stale(app.arena, daily_due, list.items, send.items.len -| 10);
+    const title = msg.title;
+    const outcomes = try cmd.send(app, w, msg);
     if (outcomes.len == 0) return w.writeAll("No notifier wants `unfinished` events (ztask notify add ...).\n");
-    try notify.writeFailures(w, outcomes);
     var sent = false;
     for (outcomes) |oc| if (oc.err == null) {
         sent = true;
@@ -565,4 +554,26 @@ test "statusPath" {
     try std.testing.expectEqualStrings("src/a.zig", statusPath(" M src/a.zig"));
     try std.testing.expectEqualStrings("new.zig", statusPath("R  old.zig -> new.zig"));
     try std.testing.expectEqualStrings("a b.txt", statusPath("?? \"a b.txt\""));
+}
+
+/// `ztask scan repos`: the repos the scan watches (registered + under scan_roots).
+pub fn listRepos(app: *App, w: *Io.Writer) Error!void {
+    const ss = try app.st.loadScan();
+    if (ss.repos.map.count() == 0) try w.writeAll("No repos registered yet (ztask registers a repo when it is used there; ztask scan --add <folder>).\n");
+    for (ss.repos.map.keys(), ss.repos.map.values()) |main, project| try w.print("  {s}  (project {s}){s}\n", .{ main, project, if (exists(app, main)) "" else "  MISSING" });
+    const rs = try roots(app);
+    if (rs.len > 0) {
+        try w.writeAll("scan_roots (their child repos are scanned too):\n");
+        for (rs) |r| try w.print("  {s}\n", .{r});
+    }
+}
+
+/// `ztask scan forget <folder>`: stop watching a repo (until ztask is used there again).
+pub fn forgetRepo(app: *App, w: *Io.Writer, dir: []const u8) Error!void {
+    if (dir.len == 0) return cmd.fail(w, "usage: ztask scan forget <folder>", .{});
+    var ss = try app.st.loadScan();
+    const main = if (store.findRepo(app.io, app.arena, dir) catch null) |r| r.main else dir;
+    if (!ss.repos.map.orderedRemove(main)) return cmd.fail(w, "{s} is not watched (ztask scan repos)", .{main});
+    try app.st.saveScan(ss);
+    try w.print("Stopped watching {s}. It comes back when ztask is used there again; a repo under scan_roots stays scanned.\n", .{main});
 }

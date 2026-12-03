@@ -32,9 +32,13 @@ operations with the `ztask` CLI in a shell (shown in parentheses).
    and how it was verified (`ztask done <id>`). Use `cancelled` for dropped work.
 7. **Notifications**: status changes to in_progress / done / blocked / cancelled are
    pushed to the user's notifiers (ntfy, Telegram, Slack) automatically. Notes and plans
-   are only logged. Add `notify: true` to an `update_task` note (`ztask note --notify`)
-   only when the user must act or decide something now; make that note short and
-   self-contained, since it is all they will read on their phone.
+   are only logged. Every notification is a fixed template ztask builds (title, then icon
+   lines: task, repository, worktree, branch, script, how often it runs); your notes do
+   not appear in them. The only text you write that reaches the user's phone is a manager
+   handoff and a `notify: true` note on `update_task` (`ztask note --notify`). Use that
+   only when the user must act or decide something now; make the note short and
+   self-contained, since it is all they will read. The user's notifier has a daily limit
+   (ntfy.sh), so every push counts.
 
 ## Handoffs (checkpoints)
 
@@ -53,6 +57,8 @@ how to take off from there. ztask adds the git branch, commit and uncommitted fi
 - If a session ends with tasks still open, ztask writes an automatic checkpoint from your last
   note and plan and pushes an `unfinished` notification to the user. A checkpoint you write
   yourself is always better than the automatic one.
+- A checkpoint that is wrong can be corrected with `update_checkpoint` (`ztask checkpoints set
+  CP-3 --next ..`) or deleted with `remove_checkpoint`; `list_checkpoints` with `id` shows one.
 
 ## Handoffs for managers
 
@@ -66,7 +72,8 @@ handoff for Samuel", "propose this to my manager"), you write it; do not hand th
    you cannot tell who it is for.
 3. Show the user the rendered text it returns. ztask pushes it to them when they are back at
    work (after the machine was off, or at the start of the day), ready to forward;
-   `send_handoff` (`ztask manager send <id>`) sends it now. `list_handoffs` lists them.
+   `send_handoff` (`ztask manager send <id>`) sends it now. `list_handoffs` lists them;
+   `update_handoff` (`ztask manager set <id> ..`) changes one, `remove_handoff` deletes it.
 
 Write it in the user's language, plainly, for a manager without your context: short sentences,
 no internal jargon, the concrete example in `why`, steps a manager can follow. The fields render as:
@@ -98,9 +105,14 @@ Resultado esperado: <outcome>
   `digest: true`. For anything else, `command`: a shell command or script run in `dir`. When
   the job needs an agent, use a non-interactive agent command the user already has. Confirm
   the job with the user before you add a `command` that changes things (pushes, PRs, messages).
-- `list_schedules` shows next/last runs and whether the timer is installed. If it is not, tell
-  the user to run `ztask schedule install` once. `run_schedule` runs a job now,
-  `remove_schedule` deletes one.
+- **A scheduled command is silent.** ztask does not push its runs ("done") unless the user asks:
+  `notify: failure` (only when it fails) or `notify: always` (`--notify-on`). The digest is
+  always pushed. A script that has something to tell the user sends its own message, so do not
+  also set `notify: always` on it, and never on a job that runs more than a few times a day.
+- `list_schedules` shows how often each job runs, its notify setting, next/last runs and whether
+  the timer is installed. If it is not, tell the user to run `ztask schedule install` once.
+  `run_schedule` runs a job now, `update_schedule` changes one (time, command, `notify`,
+  `enabled: false` to pause it), `remove_schedule` deletes one.
 
 `add_schedule` (`ztask schedule add <name> --at "<when>" --digest | --run "<command>"`) runs the
 pending-task digest or a shell command at set local times: `"daily 09:00"`, `"weekdays 18:30"`,

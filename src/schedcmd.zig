@@ -14,6 +14,7 @@ const cmd = @import("commands.zig");
 const store = @import("store.zig");
 const config = @import("config.zig");
 const notify = @import("notify.zig");
+const templates = @import("templates.zig");
 const sched = @import("schedule.zig");
 const handoffcmd = @import("handoffcmd.zig");
 const scan = @import("scan.zig");
@@ -53,9 +54,48 @@ pub const AddOptions = struct {
     project: []const u8 = "",
     once: bool = false,
     catch_up: bool = true,
+    /// never | failure | always ("" = the kind's default: digest always, run never)
+    notify: []const u8 = "",
     /// replace an existing job of that name
     replace: bool = false,
 };
+
+pub const Policy = enum { never, failure, always };
+
+/// When a job's runs are pushed. A command is silent unless asked: scripts that
+/// want to tell you something send their own message.
+pub fn policy(job: store.Job) Policy {
+    if (std.meta.stringToEnum(Policy, job.notify)) |p| return p;
+    return if (std.mem.eql(u8, job.kind, "digest")) .always else .never;
+}
+
+fn checkPolicy(w: *Io.Writer, v: []const u8) Error!void {
+    if (v.len > 0 and std.meta.stringToEnum(Policy, v) == null)
+        return fail(w, "--notify takes never, failure or always (\"{s}\")", .{v});
+}
+
+/// Due times of `job` in (now, now + secs], capped at `cap`.
+fn dueCount(job: store.Job, z: sched.Zone, now: i64, secs: i64, cap: usize) usize {
+    const spec = sched.parseSpec(job.when) catch return 0;
+    var n: usize = 0;
+    var t = now;
+    while (sched.nextDue(spec, z, t)) |d| {
+        if (d > now + secs or n >= cap) break;
+        n += 1;
+        t = d;
+    }
+    return n;
+}
+
+/// "*/15 * * * * · 96×/day": the when-spec and how many runs that makes.
+pub fn frequency(app: *App, job: store.Job, z: sched.Zone, now: i64) ![]const u8 {
+    const spec = sched.parseSpec(job.when) catch return job.when;
+    if (job.once or spec.once_local != null) return std.fmt.allocPrint(app.arena, "{s} \u{00B7} once", .{job.when});
+    const n = dueCount(job, z, now, 7 * 86400, 7 * 24 * 60);
+    if (n == 0) return job.when;
+    if (n % 7 == 0) return std.fmt.allocPrint(app.arena, "{s} \u{00B7} {d}\u{00D7}/day", .{ job.when, n / 7 });
+    return std.fmt.allocPrint(app.arena, "{s} \u{00B7} {d}\u{00D7}/week", .{ job.when, n });
+}
 
 pub fn add(app: *App, w: *Io.Writer, name: []const u8, o: AddOptions) Error!void {
     if (name.len == 0) return fail(w, "a job name is required: ztask schedule add <name> --at \"<when>\" (--digest | --run \"<command>\")", .{});
@@ -63,6 +103,7 @@ pub fn add(app: *App, w: *Io.Writer, name: []const u8, o: AddOptions) Error!void
         return fail(w, "name \"{s}\" may only contain letters, digits, '-' and '_'", .{name});
     if (o.when.len == 0) return fail(w, "--at is required, e.g. --at \"daily 09:00\", \"mon 09:00\", \"weekdays 18:30\", \"2026-12-01 09:00\" or a cron line \"0 9 * * 1\"", .{});
     if (o.digest == (o.command.len > 0)) return fail(w, "give either --digest (pending task titles) or --run \"<shell command>\"", .{});
+    try checkPolicy(w, o.notify);
     const spec = sched.parseSpec(o.when) catch
         return fail(w, "cannot read --at \"{s}\": use \"HH:MM\", \"daily|weekdays|weekends|mon,wed HH:MM\", \"YYYY-MM-DD HH:MM\", @hourly/@daily/@weekly or 5-field cron", .{o.when});
     const z = zone(app);
@@ -79,6 +120,7 @@ pub fn add(app: *App, w: *Io.Writer, name: []const u8, o: AddOptions) Error!void
         .project = o.project,
         .once = o.once or spec.once_local != null,
         .catch_up = o.catch_up,
+        .notify = o.notify,
         .created = try isoOf(app, now),
         .by = app.by,
     };
@@ -90,6 +132,7 @@ pub fn add(app: *App, w: *Io.Writer, name: []const u8, o: AddOptions) Error!void
     try app.log("", "schedule", try std.fmt.allocPrint(app.arena, "added {s} ({s}): {s}", .{ name, o.when, if (o.digest) "pending-task digest" else o.command }));
     try w.print("Scheduled {s}: {s}\n", .{ name, o.when });
     try writeJob(app, w, job, rt, z, now);
+    try budgetNote(w, job, z, now);
     if (!timerInstalled(app)) try w.writeAll("note: the timer that runs schedules is not installed yet: run `ztask schedule install`\n");
 }
 
@@ -108,7 +151,9 @@ fn writeJob(app: *App, w: *Io.Writer, job: store.Job, rt: store.Runtime, z: sche
     });
     if (job.project.len > 0) try w.print("  (project {s})", .{job.project});
     if (job.dir.len > 0) try w.print("  in {s}", .{job.dir});
-    try w.writeByte('\n');
+    try w.print("\n    runs: {s}", .{try frequency(app, job, z, now)});
+    if (rt.jobs.map.get(job.name)) |js| if (js.runs > 0) try w.print(" (ran {d}x here)", .{js.runs});
+    try w.print("   notify: {t}{s}\n", .{ policy(job), if (job.notify.len == 0) " (default)" else "" });
     if (job.enabled) if (sched.parseSpec(job.when)) |spec| {
         if (sched.nextDue(spec, z, now)) |n| try w.print("    next: {s}\n", .{try sched.formatLocal(app.arena, z, n)});
     } else |_| try w.writeAll("    invalid schedule\n");
@@ -126,6 +171,93 @@ pub fn list(app: *App, w: *Io.Writer) Error!void {
     try w.print("time zone: {s}", .{z.name});
     if (secsOf(rt.last_tick)) |t| try w.print("; last tick {s}", .{try sched.formatLocal(app.arena, z, t)});
     try w.print("; timer {s}\n", .{if (timerInstalled(app)) "installed" else "NOT installed (ztask schedule install)"});
+}
+
+/// A job that pushes every run at a high rate eats a notifier's daily limit.
+fn budgetNote(w: *Io.Writer, job: store.Job, z: sched.Zone, now: i64) !void {
+    if (policy(job) != .always) return;
+    const n = dueCount(job, z, now, 86400, 2000);
+    if (n > 4) try w.print("note: notify=always pushes every run: about {d} notifications a day. `--notify-on failure` (MCP: notify=failure) pushes only failures.\n", .{n});
+}
+
+/// `ztask schedule show <name>`
+pub fn show(app: *App, w: *Io.Writer, name: []const u8) Error!void {
+    const job = (try app.st.loadJob(name)) orelse return fail(w, "no scheduled job \"{s}\" (ztask schedule list)", .{name});
+    try writeJob(app, w, job, try app.st.loadRuntime(), zone(app), nowSecs(app));
+}
+
+pub const EditOptions = struct {
+    when: ?[]const u8 = null,
+    command: ?[]const u8 = null,
+    dir: ?[]const u8 = null,
+    project: ?[]const u8 = null,
+    notify: ?[]const u8 = null,
+    once: ?bool = null,
+    catch_up: ?bool = null,
+    enabled: ?bool = null,
+};
+
+/// `ztask schedule set <name> [--at ..] [--run ..] [--notify ..] ...`: change only the given fields.
+pub fn update(app: *App, w: *Io.Writer, name: []const u8, o: EditOptions) Error!void {
+    var job = (try app.st.loadJob(name)) orelse return fail(w, "no scheduled job \"{s}\" (ztask schedule add {s} ...)", .{ name, name });
+    var changes: std.ArrayList(u8) = .empty;
+    const z = zone(app);
+    const now = nowSecs(app);
+    var restart = false;
+    if (o.when) |v| {
+        const spec = sched.parseSpec(v) catch return fail(w, "cannot read --at \"{s}\"", .{v});
+        if (spec.once_local != null and sched.nextDue(spec, z, now) == null) return fail(w, "{s} is in the past", .{v});
+        job.when = v;
+        if (spec.once_local != null) job.once = true;
+        restart = true;
+        try changes.appendSlice(app.arena, " when");
+    }
+    if (o.command) |v| {
+        if (std.mem.eql(u8, job.kind, "digest")) return fail(w, "{s} is a digest; it has no command", .{name});
+        if (v.len == 0) return fail(w, "--run cannot be empty", .{});
+        job.command = v;
+        try changes.appendSlice(app.arena, " command");
+    }
+    if (o.dir) |v| {
+        job.dir = v;
+        try changes.appendSlice(app.arena, " dir");
+    }
+    if (o.project) |v| {
+        job.project = v;
+        try changes.appendSlice(app.arena, " project");
+    }
+    if (o.notify) |v| {
+        try checkPolicy(w, v);
+        job.notify = v;
+        try changes.appendSlice(app.arena, " notify");
+    }
+    if (o.once) |v| {
+        job.once = v;
+        try changes.appendSlice(app.arena, " once");
+    }
+    if (o.catch_up) |v| {
+        job.catch_up = v;
+        try changes.appendSlice(app.arena, " catch-up");
+    }
+    if (o.enabled) |v| {
+        if (v != job.enabled) restart = true;
+        job.enabled = v;
+        try changes.appendSlice(app.arena, if (v) " enabled" else " disabled");
+    }
+    if (changes.items.len == 0) return fail(w, "nothing to change: give --at, --run, --dir, --notify, --once, --catch-up or --enabled", .{});
+    try app.st.saveJob(job);
+    var rt = try app.st.loadRuntime();
+    if (restart) {
+        // a new time (or re-enabled): count from now, nothing in between is "missed"
+        const gop = try rt.jobs.map.getOrPut(app.arena, name);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.last_due = try isoOf(app, now);
+        try app.st.saveRuntime(rt);
+    }
+    try app.log("", "schedule", try std.fmt.allocPrint(app.arena, "changed {s}:{s}", .{ name, changes.items }));
+    try w.print("Updated {s}:{s}\n", .{ name, changes.items });
+    try writeJob(app, w, job, rt, z, now);
+    try budgetNote(w, job, z, now);
 }
 
 pub fn remove(app: *App, w: *Io.Writer, name: []const u8) Error!void {
@@ -163,78 +295,78 @@ const RunInfo = struct {
 
 const Result = struct { ok: bool, summary: []const u8 };
 
-/// Run a job and push its result. Never fails on the job itself.
-fn execute(app: *App, w: *Io.Writer, job: store.Job, info: RunInfo, z: sched.Zone) !Result {
+/// Run a job; push its result only as its notify policy says (`force_push`: always,
+/// for `ztask digest --push`). Never fails on the job itself.
+fn execute(app: *App, w: *Io.Writer, job: store.Job, info: RunInfo, z: sched.Zone, run_no: u64, force_push: bool) !Result {
     var late_line: []const u8 = "";
     if (info.late) {
-        late_line = try std.fmt.allocPrint(app.arena, "late: was due {s}{s}", .{
+        late_line = try std.fmt.allocPrint(app.arena, "was due {s}{s}", .{
             try sched.formatLocal(app.arena, z, info.due),
             if (info.count > 1) try std.fmt.allocPrint(app.arena, " ({d} runs missed, made up once)", .{info.count}) else "",
         });
     }
-    var title: []const u8 = undefined;
-    var body: Io.Writer.Allocating = .init(app.arena);
-    const bw = &body.writer;
+    const now = nowSecs(app);
+    var msg: notify.Message = undefined;
     var res: Result = undefined;
     if (std.mem.eql(u8, job.kind, "digest")) {
-        const n = try digest(app, bw, job.project);
-        title = try std.fmt.allocPrint(app.arena, "{d} pending task{s}", .{ n, if (n == 1) "" else "s" });
-        res = .{ .ok = true, .summary = title };
+        var d = try digest(app, job.project);
+        d.job = if (info.due > 0 or run_no > 0) job.name else "";
+        d.frequency = if (d.job.len > 0) try frequency(app, job, z, now) else "";
+        msg = try templates.digest(app.arena, d);
+        res = .{ .ok = true, .summary = msg.title };
+        try w.print("{s}: {s}{s}{s}\n", .{ job.name, msg.title, if (late_line.len > 0) " - late: " else "", late_line });
     } else {
         const r = try runCommand(app, job, info);
-        title = if (r.ok)
-            try std.fmt.allocPrint(app.arena, "{s}: done", .{job.name})
-        else
-            try std.fmt.allocPrint(app.arena, "{s}: FAILED ({s})", .{ job.name, r.status });
-        try bw.writeAll(job.command);
-        if (r.tail.len > 0) try bw.print("\n{s}", .{r.tail});
-        try bw.print("\nlog: {s}", .{r.log_path});
+        msg = try templates.scheduleRun(app.arena, .{
+            .job = job.name,
+            .ok = r.ok,
+            .status = r.status,
+            .command = job.command,
+            .where = try cmd.gitWhere(app, job.dir),
+            .frequency = try frequency(app, job, z, now),
+            .run_no = run_no,
+            .output = r.tail,
+            .log_path = r.log_path,
+            .late = late_line,
+        });
         res = .{ .ok = r.ok, .summary = if (r.ok) "ok" else r.status };
+        try w.print("{s}: {s} ({s}){s}{s}\n", .{ job.name, if (r.ok) "done" else "FAILED", r.status, if (late_line.len > 0) " - late: " else "", late_line });
     }
-    if (late_line.len > 0) try bw.print("\n({s})", .{late_line});
-    const label = if (std.mem.startsWith(u8, title, job.name)) "" else try std.fmt.allocPrint(app.arena, "{s}: ", .{job.name});
-    try w.print("{s}{s}{s}{s}\n", .{ label, title, if (late_line.len > 0) " - " else "", late_line });
-    const outcomes = try notify.dispatch(app.io, app.arena, app.config_root, app.env, .{
-        .event = .schedule,
-        .project = if (job.project.len > 0) job.project else "ztask",
-        .task_id = job.name,
-        .task_title = body.written(),
-        .title = title,
-    }, .{});
-    try notify.writeFailures(w, outcomes);
+    const push = force_push or switch (policy(job)) {
+        .always => true,
+        .failure => !res.ok,
+        .never => false,
+    };
+    if (!push) return res;
+    const outcomes = try cmd.send(app, w, msg);
     if (outcomes.len == 0) try w.writeAll("note: no notifier wants `schedule` events (ztask notify add ...)\n");
     return res;
 }
 
 /// `ztask digest [--push]` / digest_tasks: the digest now, optionally pushed.
 pub fn digestNow(app: *App, w: *Io.Writer, project: []const u8, push: bool) Error!void {
-    if (!push) {
-        var body: Io.Writer.Allocating = .init(app.arena);
-        const n = try digest(app, &body.writer, project);
-        return w.print("{d} pending task{s}\n{s}\n", .{ n, if (n == 1) "" else "s", body.written() });
-    }
-    _ = try execute(app, w, .{ .name = "digest", .when = "", .kind = "digest", .project = project }, .{}, zone(app));
-    var body: Io.Writer.Allocating = .init(app.arena);
-    _ = try digest(app, &body.writer, project);
-    try w.print("{s}\n", .{body.written()});
+    const msg = try templates.digest(app.arena, try digest(app, project));
+    try w.print("{s}\n{s}\n", .{ msg.title, try msg.body(app.arena) });
+    if (!push) return;
+    const outcomes = try cmd.send(app, w, msg);
+    if (outcomes.len == 0) return w.writeAll("note: no notifier wants `schedule` events (ztask notify add ...)\n");
+    try w.writeAll("Sent.\n");
 }
 
 /// Pending (todo / planned / in progress / blocked) task titles, doing-now first.
-/// Returns how many there are.
-fn digest(app: *App, w: *Io.Writer, project: []const u8) !usize {
+fn digest(app: *App, project: []const u8) !templates.Digest {
     const tasks = try app.st.loadTasks();
     const order = [_]store.Status{ .in_progress, .blocked, .planned, .todo };
     const max_lines = 40;
+    var titles: std.ArrayList([]const u8) = .empty;
     var n: usize = 0;
-    for (order) |s| for (tasks) |t| {
-        if (t.status != s) continue;
+    for (order) |st| for (tasks) |t| {
+        if (t.status != st) continue;
         if (project.len > 0 and !std.mem.eql(u8, t.project, project)) continue;
-        if (n < max_lines) try w.print("{s}- {s}", .{ if (n > 0) "\n" else "", t.title });
+        if (n < max_lines) try titles.append(app.arena, t.title);
         n += 1;
     };
-    if (n > max_lines) try w.print("\n... and {d} more", .{n - max_lines});
-    if (n == 0) try w.writeAll("Nothing pending.");
-    return n;
+    return .{ .count = n, .titles = titles.items, .more = n -| max_lines, .project = project };
 }
 
 const CommandResult = struct { ok: bool, status: []const u8, tail: []const u8, log_path: []const u8 };
@@ -291,7 +423,14 @@ fn tail(app: *App, rel: []const u8) ![]const u8 {
 /// `ztask schedule run <name>`: run a job now, by hand (its schedule is unchanged).
 pub fn runNow(app: *App, w: *Io.Writer, name: []const u8) Error!void {
     const job = (try app.st.loadJob(name)) orelse return fail(w, "no scheduled job \"{s}\" (ztask schedule list)", .{name});
-    const r = try execute(app, w, job, .{}, zone(app));
+    var rt = try app.st.loadRuntime();
+    const gop = try rt.jobs.map.getOrPut(app.arena, name);
+    if (!gop.found_existing) gop.value_ptr.* = .{};
+    gop.value_ptr.runs += 1;
+    const r = try execute(app, w, job, .{}, zone(app), gop.value_ptr.runs, false);
+    gop.value_ptr.last_run = try isoOf(app, nowSecs(app));
+    gop.value_ptr.last_result = r.summary;
+    try app.st.saveRuntime(rt);
     try app.log("", "schedule", try std.fmt.allocPrint(app.arena, "ran {s} by hand: {s}", .{ name, r.summary }));
     if (!r.ok) return error.Reported;
 }
@@ -302,7 +441,7 @@ pub const TickOptions = struct {
     now: ?i64 = null,
 };
 
-const Missed = struct { job: []const u8, times: []const i64, count: usize, made_up: bool };
+const Missed = struct { job: store.Job, times: []const i64, count: usize, made_up: bool };
 
 /// What the timer runs every minute: run what came due, make up what was missed.
 pub fn tick(app: *App, w: *Io.Writer, opts: TickOptions) Error!void {
@@ -352,9 +491,10 @@ pub fn tick(app: *App, w: *Io.Writer, opts: TickOptions) Error!void {
         }
         js.last_due = try isoOf(app, latest);
         const run_it = !late or job.catch_up;
-        if (n_missed > 0) try missed.append(app.arena, .{ .job = job.name, .times = times.items, .count = n_missed, .made_up = run_it });
+        if (n_missed > 0) try missed.append(app.arena, .{ .job = job, .times = times.items, .count = n_missed, .made_up = run_it });
         if (run_it) {
-            const r = try execute(app, w, job, .{ .due = latest, .late = late, .count = count }, z);
+            js.runs += 1;
+            const r = try execute(app, w, job, .{ .due = latest, .late = late, .count = count }, z, js.runs, false);
             js.last_run = try isoOf(app, now);
             js.last_result = r.summary;
             ran += 1;
@@ -387,36 +527,34 @@ pub fn tick(app: *App, w: *Io.Writer, opts: TickOptions) Error!void {
     if (ran == 0 and missed.items.len == 0 and !handed and !scanned) try w.writeAll("Nothing due.\n");
 }
 
-/// One `missed` push listing what came due while the machine was away.
+/// One `missed` push listing what came due while the machine was away. Jobs that
+/// never notify (a silent script) are logged, not pushed.
 fn reportMissed(app: *App, w: *Io.Writer, missed: []const Missed, prev_tick: ?i64, now: i64, z: sched.Zone) !void {
-    var total: usize = 0;
-    for (missed) |m| total += m.count;
-    var body: Io.Writer.Allocating = .init(app.arena);
-    const bw = &body.writer;
+    var gap: []const u8 = "";
     if (prev_tick) |p| if (now - p > grace_s) {
-        try bw.print("No schedule tick between {s} and {s} (machine off or asleep).\n", .{
+        gap = try std.fmt.allocPrint(app.arena, "{s} \u{2192} {s} (machine off or asleep)", .{
             try sched.formatLocal(app.arena, z, p), try sched.formatLocal(app.arena, z, now),
         });
     };
-    for (missed, 0..) |m, i| {
-        if (i > 0) try bw.writeByte('\n');
-        try bw.print("- {s}: ", .{m.job});
+    var entries: std.ArrayList(templates.MissedJob) = .empty;
+    var silent: usize = 0;
+    for (missed) |m| {
         // the due times that did not run on time (all of them when late, else all but the last)
         const shown = m.times[0..@min(m.times.len, m.count)];
-        for (shown, 0..) |t, k| try bw.print("{s}{s}", .{ if (k > 0) ", " else "", try sched.formatLocal(app.arena, z, t) });
-        if (m.count > shown.len) try bw.print(" (+{d} more)", .{m.count - shown.len});
-        try bw.writeAll(if (m.made_up) " -> ran now" else " -> skipped (catch-up off)");
+        var times: Io.Writer.Allocating = .init(app.arena);
+        for (shown, 0..) |t, k| try times.writer.print("{s}{s}", .{ if (k > 0) ", " else "", try sched.formatLocal(app.arena, z, t) });
+        if (m.count > shown.len) try times.writer.print(" (+{d} more)", .{m.count - shown.len});
+        const e: templates.MissedJob = .{ .job = m.job.name, .times = times.written(), .count = m.count, .made_up = m.made_up, .frequency = try frequency(app, m.job, z, now) };
+        try w.print("missed: {s}: {s} -> {s}\n", .{ e.job, e.times, if (e.made_up) "ran now" else "skipped (catch-up off)" });
+        if (policy(m.job) == .never) {
+            silent += 1;
+            continue;
+        }
+        try entries.append(app.arena, e);
     }
-    const title = try std.fmt.allocPrint(app.arena, "Missed {d} scheduled run{s}", .{ total, if (total == 1) "" else "s" });
-    try w.print("{s}\n{s}\n", .{ title, body.written() });
-    const outcomes = try notify.dispatch(app.io, app.arena, app.config_root, app.env, .{
-        .event = .missed,
-        .project = "ztask",
-        .task_id = "schedule",
-        .task_title = body.written(),
-        .title = title,
-    }, .{});
-    try notify.writeFailures(w, outcomes);
+    if (entries.items.len == 0) return;
+    const msg = try templates.missed(app.arena, entries.items, gap);
+    _ = try cmd.send(app, w, msg);
 }
 
 const lock_file = "run/tick.lock";

@@ -25,7 +25,8 @@ const instructions =
     "When a session ends with tasks still open, ztask writes an automatic checkpoint and tells the user (unfinished event). " ++
     "now_tasks shows the current picture. " ++
     "When the user asks where work was left unfinished or uncommitted (across repos and worktrees), use scan_repos; the schedule timer already runs it and sends one stale-work reminder a day, so do not schedule it. Set remind (daily/urgent/off) on update_task only when the user asks. " ++
-    "When the user asks what is pending, for a digest, or to be sent one, use digest_tasks (push=true sends it). When the user wants something done at a set time (a daily digest, a weekly PR, a reminder), use add_schedule; runs missed while the machine was off are made up once and reported. " ++
+    "When the user asks what is pending, for a digest, or to be sent one, use digest_tasks (push=true sends it). When the user wants something done at a set time (a daily digest, a weekly PR, a reminder), use add_schedule; runs missed while the machine was off are made up once and reported. A scheduled command is silent: its runs are not pushed unless the user asks (notify=failure|always); the digest is pushed. Never add notify=always to a job that runs more than a few times a day: the user's notifier has a daily limit. To change, pause or silence a job use update_schedule. " ++
+    "Notifications are fixed templates built by ztask (title plus task, repository, worktree, branch, script, how often it runs); the only text you write that reaches the user's phone is a manager handoff and an update_task note with notify=true. Checkpoints and handoffs can be corrected (update_checkpoint, update_handoff) or removed; tasks cannot be deleted. " ++
     "When the user asks for a handoff, proposal or update for their manager, gather the facts from the task, its log and the code, then write it with manager_handoff in the user's language and their model (intro naming the origin, why it matters with a real example, numbered plan, expected result); ztask sends it to the user when they are back at work (send_handoff sends it now). " ++
     "scrape_remote only READS the linked Monday item's description and updates; it never writes to Monday.";
 
@@ -45,17 +46,22 @@ const tools_json = "[" ++
     \\},"title":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"monday_url":{"type":"string"},"remind":{"type":"string","enum":["daily","urgent","off","default"],"description":"Stale reminders for this task. ONLY set it when the user explicitly asks: daily = in the once-a-day stale reminder; urgent = also nagged every hour while stale; off = never; default = uncommitted-work tasks daily, others none"},"note":{"type":"string","description":"What was just done"},"plan":{"type":"string","description":"What you will do next"},"notify":{"type":"boolean","description":"Push this note to the user now. Only when they must act or decide; status changes are pushed automatically"}}}},
     \\{"name":"checkpoint_task","description":"Record a handoff for a task so another agent (or a later session) can take off from here: where it stands, how to continue, files to read first. The git branch, commit and uncommitted files are captured automatically. Call it before you stop with the task unfinished.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"task":{"type":"string","description":"Task id or title fragment. Empty = current task"},"summary":{"type":"string","description":"Where things stand: what is done, what is half done, decisions made (default: the last note)"},"next":{"type":"string","description":"How to take off from here: concrete next steps, commands to run, open questions (default: the last plan)"},"files":{"type":"array","items":{"type":"string"},"description":"Files the next agent should read first (default: the uncommitted files)"}}}},
     \\{"name":"resume_task","description":"Read the handoff for a task: its latest checkpoint (summary, next steps, files, git state compared to now) and everything logged since. Use it when picking up work another agent or session left.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Task id or title fragment. Empty = current task"}}}},
-    \\{"name":"list_checkpoints","description":"List checkpoints (handoffs) of the project, or of one task.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Only this task"}}}},
+    \\{"name":"list_checkpoints","description":"List checkpoints (handoffs) of the project, or of one task. With id, the whole checkpoint.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Only this task"},"id":{"type":"string","description":"CP-3: show this checkpoint"}}}},
+    \\{"name":"update_checkpoint","description":"Correct a checkpoint: only the fields given change.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"CP-3"},"summary":{"type":"string"},"next":{"type":"string"},"files":{"type":"array","items":{"type":"string"}}},"required":["id"]}},
+    \\{"name":"remove_checkpoint","description":"Delete a checkpoint (one that is wrong or obsolete). Tasks themselves cannot be deleted.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"CP-3"}},"required":["id"]}},
     \\{"name":"scrape_remote","description":"READ-ONLY: open Monday with Playwright and refresh the description and updates of tasks linked to Monday items. May open a browser window. import=true also creates local tasks for board items assigned to the user.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Only this task; empty = all open linked tasks"},"import":{"type":"boolean"},"url":{"type":"string","description":"Board URL for import (default: config board_url)"},"debug":{"type":"boolean"}}}},
     \\{"name":"draft_update","description":"Text for the next update on the linked Monday item: local progress and plans logged since the latest Monday update. Does not post anything.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string"}}}},
     \\{"name":"task_history","description":"Recent progress log events.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"task":{"type":"string","description":"Only this task"},"limit":{"type":"integer","default":30}}}},
-    \\{"name":"add_schedule","description":"Schedule a job: the pending-task digest (titles only) or a shell command, at set local times. Runs come from a timer that ticks every minute and at boot (`ztask schedule install`); a run missed while the machine was off is made up once when it is back, and the user is told what was missed. Commands get ZTASK_SCHEDULE_DUE / _LATE / _MISSED in their environment.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Job name (letters, digits, - and _)"},"when":{"type":"string","description":"\"daily 09:00\", \"09:00\", \"weekdays 18:30\", \"mon 09:00\", \"mon,wed,fri 09:00\", \"2026-12-01 09:00\" (once), @hourly/@daily/@weekly, or 5-field cron"},"digest":{"type":"boolean","description":"Send the titles of pending tasks"},"command":{"type":"string","description":"Shell command to run instead (sh -c), e.g. a script or `claude -p ...`"},"dir":{"type":"string","description":"Folder the command runs in (default: the folder this server runs in)"},"digest_project":{"type":"string","description":"Digest only this project (default: every project)"},"once":{"type":"boolean","description":"Remove the job after its first run"},"catch_up":{"type":"boolean","default":true,"description":"Make up a run missed while the machine was off (false = only report it)"},"replace":{"type":"boolean","description":"Replace a job with the same name"}},"required":["name","when"]}},
-    \\{"name":"list_schedules","description":"Scheduled jobs with their next and last run, the time zone and whether the timer is installed.","inputSchema":{"type":"object","properties":{}}},
+    \\{"name":"add_schedule","description":"Schedule a job: the pending-task digest (titles only) or a shell command, at set local times. Runs come from a timer that ticks every minute and at boot (`ztask schedule install`); a run missed while the machine was off is made up once when it is back, and the user is told what was missed. Commands get ZTASK_SCHEDULE_DUE / _LATE / _MISSED in their environment. A command's runs are NOT pushed to the user unless notify says so; the digest always is.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Job name (letters, digits, - and _)"},"when":{"type":"string","description":"\"daily 09:00\", \"09:00\", \"weekdays 18:30\", \"mon 09:00\", \"mon,wed,fri 09:00\", \"2026-12-01 09:00\" (once), @hourly/@daily/@weekly, or 5-field cron"},"digest":{"type":"boolean","description":"Send the titles of pending tasks"},"command":{"type":"string","description":"Shell command to run instead (sh -c), e.g. a script or `claude -p ...`"},"dir":{"type":"string","description":"Folder the command runs in (default: the folder this server runs in)"},"digest_project":{"type":"string","description":"Digest only this project (default: every project)"},"once":{"type":"boolean","description":"Remove the job after its first run"},"catch_up":{"type":"boolean","default":true,"description":"Make up a run missed while the machine was off (false = only report it)"},"replace":{"type":"boolean","description":"Replace a job with the same name"},"notify":{"type":"string","enum":["never","failure","always"],"description":"When a run is pushed to the user. Default: digest always, command never. Leave it unset unless the user asks to be told; a script that has something to say sends its own message"}},"required":["name","when"]}},
+    \\{"name":"update_schedule","description":"Change a scheduled job: only the fields given change (time, command, folder, notify, once, catch_up, enabled). Use it to silence a job (notify=never) or pause it (enabled=false) instead of removing it.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"when":{"type":"string"},"command":{"type":"string"},"dir":{"type":"string"},"digest_project":{"type":"string"},"notify":{"type":"string","enum":["never","failure","always"],"description":"When a run is pushed to the user. Default: digest always, command never. Leave it unset unless the user asks to be told; a script that has something to say sends its own message"},"once":{"type":"boolean"},"catch_up":{"type":"boolean"},"enabled":{"type":"boolean"}},"required":["name"]}},
+    \\{"name":"list_schedules","description":"Scheduled jobs with how often they run, their notify setting, next and last run, the time zone and whether the timer is installed. With name, only that job.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}}}},
     \\{"name":"remove_schedule","description":"Delete a scheduled job.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
     \\{"name":"manager_handoff","description":"Save a handoff for the user's manager: the message the user will forward (a task to propose, where work stands). ztask pushes it to the user when they are back at work (after the machine was off, or at the start of the day). Write it in the user's language, plainly, with a concrete example. Rendered as '<to>, <intro>', then 'Por que importa: <why>', then 'Como pretendemos fazer:' with the numbered how steps, then 'Resultado esperado: <outcome>'.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"task":{"type":"string","description":"Task id or title fragment it is about (optional)"},"to":{"type":"string","description":"The manager's name, e.g. Samuel"},"intro":{"type":"string","description":"Opening after the name: what is proposed or reported and where it came from, e.g. 'queria propor uma tarefa que saiu da call X: ...'"},"why":{"type":"string","description":"Why it matters: the problem today, with a real example"},"how":{"type":"array","items":{"type":"string"},"description":"The plan, one step per item (numbered when rendered)"},"outcome":{"type":"string","description":"Expected result"},"text":{"type":"string","description":"The whole message, used instead of the fields above"}}}},
     \\{"name":"list_handoffs","description":"Handoffs for managers: pending ones (all=true: sent ones too). With id, the full text of one.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Project name (default: the project this server runs in)"},"all_projects":{"type":"boolean","description":"Look across every project in the store"},"all":{"type":"boolean"},"id":{"type":"string","description":"H-3: print this handoff's text"}}}},
+    \\{"name":"update_handoff","description":"Change a manager handoff: only the fields given change. pending=true sends an already-sent one again when the user is back at work.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"H-3"},"task":{"type":"string"},"to":{"type":"string"},"intro":{"type":"string"},"why":{"type":"string"},"how":{"type":"array","items":{"type":"string"}},"outcome":{"type":"string"},"text":{"type":"string"},"pending":{"type":"boolean"}},"required":["id"]}},
+    \\{"name":"remove_handoff","description":"Delete a manager handoff.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"H-3"}},"required":["id"]}},
     \\{"name":"digest_tasks","description":"The pending-task digest now: titles of every todo/planned/in-progress/blocked task (every project unless project is given). push=true also sends it to the user's notifiers. To send it at set times, use add_schedule with digest=true.","inputSchema":{"type":"object","properties":{"project":{"type":"string","description":"Only this project (default: every project)"},"push":{"type":"boolean","description":"Also send it to the user's phone/chat"}}}},
-    \\{"name":"run_schedule","description":"Run a scheduled job now (its schedule is unchanged) and push its result.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
+    \\{"name":"run_schedule","description":"Run a scheduled job now (its schedule is unchanged). Its result is pushed only as the job's notify setting says.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
     \\{"name":"send_handoff","description":"Push a manager handoff to the user now instead of waiting until they are back at work. Empty id = every pending one.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"H-3; empty = all pending"}}}},
     \\{"name":"scan_repos","description":"Find uncommitted git changes in every worktree of the repos ztask knows (every repo it was used in, plus config scan_roots) and keep one task per dirty tree (tag uncommitted; it closes itself once the tree is clean). Use it when the user asks where they left work unfinished or uncommitted. The schedule timer already runs it every 15 minutes without an agent and sends at most one stale-work reminder a day.","inputSchema":{"type":"object","properties":{"push":{"type":"boolean","description":"Send the stale-work reminder now instead of waiting for the daily one (only when the user asks)"},"stale":{"type":"string","description":"Idle time before a reminder, e.g. 90m, 2h (default: config scan_stale, else 2h)"},"dry_run":{"type":"boolean","description":"Report only: open, close and send nothing"},"add":{"type":"string","description":"Also watch the git repo of this folder from now on"}}}},
     \\{"name":"init_tasks","description":"Initialise the global ztask store (~/.ztask) and optionally a Monday account/profile. Normally not needed: the store is created on first use.","inputSchema":{"type":"object","properties":{"board_url":{"type":"string"},"user":{"type":"string","description":"The user's name as shown on Monday"}}}}
@@ -280,7 +286,16 @@ pub const Server = struct {
             .files = try strings(arena, args, "files") orelse &.{},
         });
         if (eql(name, "resume_task")) return cmd.resumeTask(app, w, task);
-        if (eql(name, "list_checkpoints")) return cmd.listCheckpoints(app, w, task);
+        if (eql(name, "list_checkpoints")) {
+            if (str(args, "id").len > 0) return cmd.showCheckpoint(app, w, str(args, "id"));
+            return cmd.listCheckpoints(app, w, task);
+        }
+        if (eql(name, "update_checkpoint")) return cmd.updateCheckpoint(app, w, str(args, "id"), .{
+            .summary = optStr(args, "summary"),
+            .next = optStr(args, "next"),
+            .files = try strings(arena, args, "files"),
+        });
+        if (eql(name, "remove_checkpoint")) return cmd.removeCheckpoint(app, w, str(args, "id"));
         if (eql(name, "add_schedule")) return schedcmd.add(app, w, str(args, "name"), .{
             .when = str(args, "when"),
             .command = str(args, "command"),
@@ -289,7 +304,18 @@ pub const Server = struct {
             .project = str(args, "digest_project"),
             .once = boolean(args, "once"),
             .catch_up = optBool(args, "catch_up") orelse true,
+            .notify = str(args, "notify"),
             .replace = boolean(args, "replace"),
+        });
+        if (eql(name, "update_schedule")) return schedcmd.update(app, w, str(args, "name"), .{
+            .when = optStr(args, "when"),
+            .command = optStr(args, "command"),
+            .dir = optStr(args, "dir"),
+            .project = optStr(args, "digest_project"),
+            .notify = optStr(args, "notify"),
+            .once = optBool(args, "once"),
+            .catch_up = optBool(args, "catch_up"),
+            .enabled = optBool(args, "enabled"),
         });
         if (eql(name, "scan_repos")) {
             const stale = str(args, "stale");
@@ -300,7 +326,10 @@ pub const Server = struct {
                 .add = str(args, "add"),
             });
         }
-        if (eql(name, "list_schedules")) return schedcmd.list(app, w);
+        if (eql(name, "list_schedules")) {
+            if (str(args, "name").len > 0) return schedcmd.show(app, w, str(args, "name"));
+            return schedcmd.list(app, w);
+        }
         if (eql(name, "digest_tasks")) return schedcmd.digestNow(app, w, str(args, "project"), boolean(args, "push"));
         if (eql(name, "run_schedule")) return schedcmd.runNow(app, w, str(args, "name"));
         if (eql(name, "send_handoff")) {
@@ -320,6 +349,20 @@ pub const Server = struct {
             .outcome = str(args, "outcome"),
             .text = str(args, "text"),
         });
+        if (eql(name, "update_handoff")) return handoffcmd.update(app, w, str(args, "id"), .{
+            .task = optStr(args, "task"),
+            .to = optStr(args, "to"),
+            .intro = optStr(args, "intro"),
+            .why = optStr(args, "why"),
+            .how = if (args == .object and args.object.get("how") != null and args.object.get("how").? == .string)
+                try handoffcmd.splitSteps(arena, str(args, "how"))
+            else
+                try strings(arena, args, "how"),
+            .outcome = optStr(args, "outcome"),
+            .text = optStr(args, "text"),
+            .pending = boolean(args, "pending"),
+        });
+        if (eql(name, "remove_handoff")) return handoffcmd.remove(app, w, str(args, "id"));
         if (eql(name, "list_handoffs")) {
             if (str(args, "id").len > 0) return handoffcmd.show(app, w, str(args, "id"));
             return handoffcmd.list(app, w, boolean(args, "all"));
