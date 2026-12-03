@@ -1,6 +1,6 @@
 {
   "name": "ztask",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Local task manager for coding agents: the agent records what it plans and what it is doing now, with push notifications. Needs the ztask binary on PATH.",
   "author": { "name": "githiago-f", "url": "https://github.com/githiago-f" },
   "homepage": "https://github.com/githiago-f/ztask",
