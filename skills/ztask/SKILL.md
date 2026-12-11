@@ -26,19 +26,29 @@ operations with the `ztask` CLI in a shell (shown in parentheses).
    `note: "<what you just did>"` and `plan: "<what you will do next>"`
    (`ztask note "<...>"`, `ztask plan "<...>"`). One or two sentences, with facts:
    files changed, tests run and their results, decisions made.
-5. **Blocked**: `update_task` with `status: blocked` and a `note` that says exactly what
+5. **Record the user's decisions**: whenever the user decides something (a choice between
+   options, a format, a scope cut, "do it like this", "don't touch that"), log it right away
+   as its own note that starts with `Decisão:` (or `Decision:`), for example
+   `note: "Decisão: usar ISO 8601 (AAAA-MM-DD) como template de data em todos os relatórios"`.
+   ztask stamps it in local time:
+   `[14:03:22 2026-12-11] Decisão: usar ISO 8601 (AAAA-MM-DD) como template de data ...`
+   (you may write the stamp yourself in that exact form). Write it so that someone with none
+   of your context knows **what** was decided, **where it applies** and, when it matters,
+   **why** and what was rejected. One decision per note; when the user changes their mind,
+   log a new decision that says which earlier one it replaces. Use the user's language.
+6. **Blocked**: `update_task` with `status: blocked` and a `note` that says exactly what
    you need from the user (`ztask block "<reason>"`).
-6. **Finish**: `update_task` with `status: done` and a closing note that says what changed
+7. **Finish**: `update_task` with `status: done` and a closing note that says what changed
    and how it was verified (`ztask done <id>`). Use `cancelled` for dropped work.
-7. **Notifications**: status changes to in_progress / done / blocked / cancelled are
-   pushed to the user's notifiers (ntfy, Telegram, Slack) automatically. Notes and plans
+8. **Notifications**: status changes to in_progress / done / blocked / cancelled are
+   pushed to the user's notifiers (gopush, ntfy, Telegram, Slack) automatically. Notes and plans
    are only logged. Every notification is a fixed template ztask builds (title, then icon
    lines: task, repository, worktree, branch, script, how often it runs); your notes do
    not appear in them. The only text you write that reaches the user's phone is a manager
    handoff and a `notify: true` note on `update_task` (`ztask note --notify`). Use that
    only when the user must act or decide something now; make the note short and
-   self-contained, since it is all they will read. The user's notifier has a daily limit
-   (ntfy.sh), so every push counts.
+   self-contained, since it is all they will read. Notifiers may have a daily limit, so every
+   push counts.
 
 ## Handoffs (checkpoints)
 
@@ -47,13 +57,17 @@ how to take off from there. ztask adds the git branch, commit and uncommitted fi
 
 - **Before you stop with work unfinished** (end of session, context running low, handing over
   to another agent): `checkpoint_task` with `summary` (what is done, what is half done,
-  decisions made) and `next` (concrete next steps, commands to run, open questions), plus
+  decisions made; the user's decisions must also be logged as `Decisão:` notes) and `next` (concrete next steps, commands to run, open questions), plus
   `files` to read first if the uncommitted files are not the right list
   (`ztask checkpoint "<summary>" --next "<steps>" [--files a,b]`).
   Write it for a reader who has none of your context.
 - **When you pick up existing work**: `resume_task` (`ztask resume <id>`) before anything else.
-  It prints the latest checkpoint, compares its git state with the working copy now, and lists
-  what was logged since. Then set the task `in_progress` and carry on from `next`.
+  It prints **every decision the user made on the task** (the `Decisão:` notes, oldest first),
+  the latest checkpoint, compares its git state with the working copy now, and lists what was
+  logged since. The decisions are binding: follow them, and where a later decision replaces an
+  earlier one, follow the later one. Do not ask the user again about something already decided;
+  if the code contradicts a decision, say so before changing anything. Then set the task
+  `in_progress` and carry on from `next`.
 - If a session ends with tasks still open, ztask writes an automatic checkpoint from your last
   note and plan and pushes an `unfinished` notification to the user. A checkpoint you write
   yourself is always better than the automatic one.

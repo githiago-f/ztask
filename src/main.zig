@@ -108,6 +108,8 @@ const usage =
     \\  notify add|set <name> --type ntfy     --url https://ntfy.sh/<topic> [--token-env VAR]
     \\  notify add|set <name> --type telegram --token-env VAR --chat <chat id>
     \\  notify add|set <name> --type slack    --webhook-env VAR
+    \\  notify add|set <name> --type gopush   --server https://<host> --topic <topic>
+    \\                       --identity-file ~/.gopush/topics/<topic>.json [--ca-file <lab CA .pem>]
     \\                  [--events started,done,blocked,cancelled,attention,unfinished,
     \\                           schedule,missed,handoff] [--enabled true|false]
     \\                  [--max-per-day <n>]   cap sends a day (ntfy.sh limits requests; 0 = no cap)
@@ -141,7 +143,7 @@ const Args = struct {
         "--type",  "--url-env", "--chat", "--webhook-env", "--events", "--enabled",
         "--summary", "--next", "--files", "--stale", "--add", "--remind",
         "--at",    "--run", "--to", "--intro", "--why", "--how", "--outcome", "--text",
-        "--notify-on", "--max-per-day", "--forget",
+        "--notify-on", "--max-per-day", "--forget", "--server", "--topic", "--identity-file", "--ca-file",
     };
 
     fn parse(arena: Allocator, raw: []const []const u8) !Args {
@@ -526,6 +528,10 @@ fn dispatch(app_ptr: *cmd.App, arena: Allocator, ctx: Ctx, command: []const u8, 
             .token_env = args.opt(&.{"--token-env"}),
             .chat_id = args.opt(&.{"--chat"}),
             .webhook_env = args.opt(&.{"--webhook-env"}),
+            .server = args.opt(&.{"--server"}),
+            .topic = args.opt(&.{"--topic"}),
+            .identity_file = args.opt(&.{"--identity-file"}),
+            .ca_file = args.opt(&.{"--ca-file"}),
             .events = try args.list(arena, &.{"--events"}),
             .enabled = if (args.opt(&.{"--enabled"})) |e| std.mem.eql(u8, e, "true") else null,
             .max_per_day = args.opt(&.{"--max-per-day"}),

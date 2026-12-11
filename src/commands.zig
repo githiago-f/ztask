@@ -13,6 +13,7 @@ const assets = @import("assets.zig");
 const config = @import("config.zig");
 const notify = @import("notify.zig");
 const templates = @import("templates.zig");
+const sched = @import("schedule.zig");
 const Task = store.Task;
 const Event = store.Event;
 const Status = store.Status;
@@ -498,7 +499,7 @@ pub fn update(app: *App, w: *Io.Writer, query: []const u8, opts: UpdateOptions) 
             try setCurrent(app, t.project, "");
         }
     }
-    if (opts.note) |n| if (std.mem.trim(u8, n, " \t\r\n").len > 0) try app.log(t.id, "note", n);
+    if (opts.note) |n| if (std.mem.trim(u8, n, " \t\r\n").len > 0) try app.log(t.id, "note", try stampDecision(app, n));
     if (opts.plan) |p| if (std.mem.trim(u8, p, " \t\r\n").len > 0) try app.log(t.id, "plan", p);
 
     try w.print("Updated {s}", .{t.id});
@@ -510,6 +511,57 @@ pub fn update(app: *App, w: *Io.Writer, query: []const u8, opts: UpdateOptions) 
     const major: ?notify.Event = if (status_msg.len > 0) notify.Event.fromStatus(t.status) else null;
     const ev = major orelse if (opts.notify) notify.Event.attention else null;
     if (ev) |e| try push(app, w, t, e, opts.note orelse opts.plan orelse "");
+}
+
+// ------------------------------------------------------------------ decisions
+
+/// A note that records what the user decided: "Decisão: ..." or "Decision: ...",
+/// optionally after its "[HH:MM:SS YYYY-MM-DD] " stamp.
+pub fn isDecision(note: []const u8) bool {
+    return decisionBody(note) != null;
+}
+
+/// The text after the stamp, starting at "Decisão:"/"Decision:"; null when not a decision.
+fn decisionBody(note: []const u8) ?[]const u8 {
+    var s = std.mem.trimStart(u8, note, " \t\r\n");
+    if (s.len > 0 and s[0] == '[') {
+        const close = std.mem.findScalar(u8, s, ']') orelse return null;
+        s = std.mem.trimStart(u8, s[close + 1 ..], " \t");
+    }
+    // ASCII case-insensitive; the UTF-8 bytes of "ã" compare as they are
+    for ([_][]const u8{ "decisão:", "decisao:", "decision:" }) |p| {
+        if (s.len >= p.len and std.ascii.eqlIgnoreCase(s[0..p.len], p)) return s;
+    }
+    return null;
+}
+
+/// Decision notes are stamped "[HH:MM:SS YYYY-MM-DD] " in local time (config `timezone`,
+/// $TZ or /etc/localtime) when the writer did not stamp them.
+fn stampDecision(app: *App, note: []const u8) ![]const u8 {
+    const trimmed = std.mem.trimStart(u8, note, " \t\r\n");
+    if (decisionBody(trimmed) == null or trimmed[0] == '[') return note;
+    const utc = Io.Clock.real.now(app.io).toSeconds();
+    return try std.fmt.allocPrint(app.arena, "{s} {s}", .{ try decisionStamp(app.arena, sched.Zone.load(app.io, app.arena, config.str(app.config_root, "timezone"), app.env), utc), trimmed });
+}
+
+/// "[HH:MM:SS YYYY-MM-DD]" for a UTC instant, in `zone`.
+pub fn decisionStamp(arena: std.mem.Allocator, zone: sched.Zone, utc: i64) ![]const u8 {
+    const local = utc + zone.offsetAt(utc);
+    const c = sched.civil(local);
+    return std.fmt.allocPrint(arena, "[{d:0>2}:{d:0>2}:{d:0>2} {d:0>4}-{d:0>2}-{d:0>2}]", .{
+        c.hour, c.minute, @as(u8, @intCast(@mod(local, 60))), @as(u64, @intCast(c.year)), c.month, c.day,
+    });
+}
+
+/// Every decision note of the task, oldest first, one per line ("  none" when there is none).
+fn writeDecisions(w: *Io.Writer, events: []const Event, task_id: []const u8) !usize {
+    var n: usize = 0;
+    for (events) |e| {
+        if (!std.mem.eql(u8, e.task, task_id) or !std.mem.eql(u8, e.kind, "note") or !isDecision(e.msg)) continue;
+        try w.print("  {s}\n", .{std.mem.trim(u8, e.msg, " \t\r\n")});
+        n += 1;
+    }
+    return n;
 }
 
 /// Send a task event to the configured notifiers; only failures are reported.
@@ -566,6 +618,11 @@ pub const NotifierOptions = struct {
     token_env: ?[]const u8 = null,
     chat_id: ?[]const u8 = null,
     webhook_env: ?[]const u8 = null,
+    /// gopush
+    server: ?[]const u8 = null,
+    topic: ?[]const u8 = null,
+    identity_file: ?[]const u8 = null,
+    ca_file: ?[]const u8 = null,
     events: ?[]const []const u8 = null,
     enabled: ?bool = null,
     /// sends a day at most ("0" = no limit)
@@ -578,7 +635,7 @@ fn notifiersPtr(app: *App) !*std.json.Value {
     return gop.value_ptr;
 }
 
-/// `ztask notify add|set <name> --type ntfy|telegram|slack ...`
+/// `ztask notify add|set <name> --type ntfy|telegram|slack|gopush ...`
 pub fn notifierSet(app: *App, w: *Io.Writer, name: []const u8, o: NotifierOptions, creating: bool) Error!void {
     if (name.len == 0) return fail(w, "a notifier name is required", .{});
     for (name) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_'))
@@ -606,6 +663,10 @@ pub fn notifierSet(app: *App, w: *Io.Writer, name: []const u8, o: NotifierOption
     try put.s(app, e, "token_env", o.token_env);
     try put.s(app, e, "chat_id", o.chat_id);
     try put.s(app, e, "webhook_env", o.webhook_env);
+    try put.s(app, e, "server", o.server);
+    try put.s(app, e, "topic", o.topic);
+    try put.s(app, e, "identity_file", o.identity_file);
+    try put.s(app, e, "ca_file", o.ca_file);
     if (o.events) |evs| {
         var arr = std.json.Array.init(app.arena);
         for (evs) |ev| {
@@ -623,11 +684,12 @@ pub fn notifierSet(app: *App, w: *Io.Writer, name: []const u8, o: NotifierOption
     // validate the shape (secrets may legitimately be missing in this shell)
     _ = notify.fromConfig(app.arena, name, e.*, app.env) catch |err| switch (err) {
         error.MissingSecret => try w.print("note: the secret's environment variable is not set in this shell; set it where ztask/the MCP server runs\n", .{}),
-        error.UnknownNotifierType => return fail(w, "--type must be ntfy, telegram or slack", .{}),
+        error.UnknownNotifierType => return fail(w, "--type must be ntfy, telegram, slack or gopush", .{}),
         error.MissingNotifierField => return fail(w, "{s}", .{switch (std.meta.stringToEnum(notify.Kind, config.str(e.*, "type")).?) {
             .ntfy => "ntfy needs --url https://ntfy.sh/<topic> (or --url-env VAR)",
             .telegram => "telegram needs --token-env VAR and --chat <chat id>",
             .slack => "slack needs --webhook-env VAR",
+            .gopush => "gopush needs --server https://<host> --topic <topic> --identity-file ~/.gopush/topics/<topic>.json",
         }}),
         else => return fail(w, "invalid notifier: {t}", .{err}),
     };
@@ -637,8 +699,8 @@ pub fn notifierSet(app: *App, w: *Io.Writer, name: []const u8, o: NotifierOption
 }
 
 pub fn notifierList(app: *App, w: *Io.Writer, only: []const u8) Error!void {
-    const entries = config.section(app.config_root, notify.section) orelse return w.writeAll("No notifiers (ztask notify add <name> --type ntfy|telegram|slack ...)\n");
-    if (entries.count() == 0) return w.writeAll("No notifiers (ztask notify add <name> --type ntfy|telegram|slack ...)\n");
+    const entries = config.section(app.config_root, notify.section) orelse return w.writeAll("No notifiers (ztask notify add <name> --type gopush|ntfy|telegram|slack ...)\n");
+    if (entries.count() == 0) return w.writeAll("No notifiers (ztask notify add <name> --type gopush|ntfy|telegram|slack ...)\n");
     for (entries.keys(), entries.values()) |name, v| {
         if (only.len > 0 and !std.mem.eql(u8, name, only)) continue;
         const n = notify.fromConfig(app.arena, name, v, app.env);
@@ -1055,6 +1117,10 @@ pub fn resumeTask(app: *App, w: *Io.Writer, query: []const u8) Error!void {
     try w.writeByte('\n');
     if (t.monday.url.len > 0) try w.print("  monday: {s}\n", .{t.monday.url});
     if (t.description.len > 0) try w.print("\nDescription:\n{s}\n", .{t.description});
+
+    // the user's decisions bind whoever continues: all of them, not only since the checkpoint
+    try w.writeAll("\nDecisions (the user's, oldest first; follow them):\n");
+    if (try writeDecisions(w, events, t.id) == 0) try w.writeAll("  (none recorded)\n");
 
     var since: []const u8 = "";
     if (latestCheckpoint(cps, t.id)) |c| {
@@ -1572,4 +1638,18 @@ pub fn installSkill(io: Io, arena: Allocator, skills_dir: []const u8, w: *Io.Wri
     const file_path = try std.fs.path.join(arena, &.{ dir_path, "SKILL.md" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = assets.skill_md });
     try w.print("Installed skill at {s}\n", .{file_path});
+}
+
+test "decision notes are recognised and stamped" {
+    try std.testing.expect(isDecision("Decisão: usar X como template de data"));
+    try std.testing.expect(isDecision("[14:03:22 2026-12-11] Decisão: usar X"));
+    try std.testing.expect(isDecision("decision: keep the old API"));
+    try std.testing.expect(isDecision("  DECISAO: ok"));
+    try std.testing.expect(!isDecision("decided to wait"));
+    try std.testing.expect(!isDecision("[note] fixed the build"));
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const utc_zone: sched.Zone = .{};
+    // 2026-12-11 14:03:22 UTC
+    try std.testing.expectEqualStrings("[14:03:22 2026-12-11]", try decisionStamp(arena_state.allocator(), utc_zone, 1796997802));
 }

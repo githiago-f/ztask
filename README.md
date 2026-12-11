@@ -129,7 +129,7 @@ like JSON (`true`, `3`, `["a"]`). Quote them to force a string: `'"true"'`.
 `ztask init --board <url> --user <name>` creates an account and a `default` profile in one step.
 Configs from older versions are migrated automatically.
 
-## Notifications (ntfy, Telegram, Slack)
+## Notifications (gopush, ntfy, Telegram, Slack)
 
 Major changes are pushed to every configured notifier: a task's status becoming
 `in_progress`, `done`, `blocked` or `cancelled`. Notes, plans and field edits are only
@@ -157,6 +157,12 @@ and they are read wherever ztask runs, so for the MCP server set them in the MCP
 `env` block.
 
 ```sh
+# gopush (self-hosted, end-to-end encrypted, push to the gopush app on your phone): create the
+# topic with the gopush CLI first (`gopush --server https://<host> create ztask`); ztask reads
+# that device's key and the topic key from the CLI's state file. --ca-file trusts only that CA
+# for the server (a home lab's own CA) instead of the system store.
+ztask notify add phone --type gopush --server https://192.168.1.10 --topic ztask \
+  --identity-file ~/.gopush/topics/ztask.json --ca-file ~/lab-push-ca.pem
 # ntfy: no account; subscribe to the topic in the ntfy app (pick a hard-to-guess name)
 ztask notify add phone --type ntfy --url https://ntfy.sh/<topic> [--token-env NTFY_TOKEN]
 # Telegram: create a bot with @BotFather, message it once, get chat.id from
@@ -179,6 +185,13 @@ events added later (`unfinished`, `schedule`, `missed`, `handoff`) until you add
 Notifiers are sent to in parallel and time out after 8 s. A failure prints a
 warning and never fails the task update. With `--max-per-day`, sends past the cap are skipped
 (with a warning) until the next UTC day; the counts are per machine, in `run/notify.json`.
+
+### Decisions
+
+When the user decides something, the agent logs it as a note that starts with `Decisão:` or
+`Decision:` (`ztask note "Decisão: usar AAAA-MM-DD como template de data"`). ztask stamps it in
+local time, `[14:03:22 2026-12-11] Decisão: ...`, and `resume` (`resume_task`) lists every
+decision of the task first, oldest first, so whoever continues knows exactly what was decided.
 
 ### Unfinished work
 
