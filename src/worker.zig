@@ -9,7 +9,7 @@
 //!
 //! Online means a fresh heartbeat. With `config set heartbeat <git remote>`, a
 //! computer's tick pushes a new blob to `refs/ztask/alive` of that remote every few
-//! minutes: no commits, and no access beyond the push it already has. The worker only
+//! minutes, together with the store's `main`: no access beyond the push it already has. The worker only
 //! looks at whether the ref changed since its last pass, by its own clock, so the
 //! computers' clocks do not matter. A store that never sent one is not watched:
 //! "no news" could just mean an idle computer.
@@ -61,7 +61,10 @@ fn sendBeat(app: *App, remote: []const u8, ts: []const u8) bool {
     app.st.dir.writeFile(app.io, .{ .sub_path = file, .data = ts }) catch return false;
     const sha = git(app, &.{ "git", "hash-object", "-w", file }) orelse return false;
     const spec = std.fmt.allocPrint(app.arena, "+{s}:{s}", .{ std.mem.trim(u8, sha, " \r\n"), alive_ref }) catch return false;
-    return git(app, &.{ "git", "push", "-q", "--no-verify", remote, spec }) != null;
+    // the store's commits go along: a background push from a git hook is killed by systemd
+    // when the tick ends, so what the tick itself logged would not reach the box.
+    // Fast-forward only: if the box has commits this store lacks, only `main` is refused.
+    return git(app, &.{ "git", "push", "-q", "--no-verify", remote, spec, "HEAD:" ++ main_ref }) != null;
 }
 
 /// Run git in the store; stdout, or null when it failed. ssh must never prompt or hang.

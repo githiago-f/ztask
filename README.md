@@ -368,8 +368,8 @@ points to its repo on the box:
 ztask config set heartbeat lab    # the remote's name; `off` stops it
 ```
 
-Every 5 minutes the timer then pushes a timestamp to `refs/ztask/alive` there. It makes no
-commits and needs no more access than the push it already has. A store that never sent a
+Every 5 minutes the timer then pushes the store's commits to `main` there (fast-forward only)
+and a timestamp to `refs/ztask/alive`. It needs no more access than the push it already has. A store that never sent a
 heartbeat is not watched. `ztask config set offline_after 30m` on the box changes the 15 minutes.
 A job that runs longer than that holds up the timer, so its computer looks offline until it ends.
 
