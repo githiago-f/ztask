@@ -8,6 +8,7 @@ const cfgcmd = @import("cfgcmd.zig");
 const schedcmd = @import("schedcmd.zig");
 const handoffcmd = @import("handoffcmd.zig");
 const scan = @import("scan.zig");
+const worker = @import("worker.zig");
 
 pub const version = @import("build_options").version;
 
@@ -79,6 +80,13 @@ const usage =
     \\  schedule install [--uninstall] [--dry-run]   set up the timer (once)
     \\  schedule tick [--dry-run]        what the timer runs
     \\
+    \\Worker      (an always-on box that other computers push their stores to)
+    \\  worker --stores <folder> [--once] [--dry-run]
+    \\                                   while a computer is offline, notify about its due jobs and
+    \\                                   stale work; never runs anything. <folder> holds <name>.git
+    \\                                   and its checkout <name>/. `config set offline_after 15m`
+    \\  config set heartbeat <git remote>   on each computer: its timer tells the box it is online
+    \\
     \\Handoffs for managers   (pushed to you when you are back at work, ready to forward)
     \\  manager add [-t <task>] --to <name> --intro <opening> [--why ..] [--how "step; step"]
     \\              [--outcome ..] [--text <whole message>]
@@ -111,7 +119,7 @@ const usage =
     \\  notify add|set <name> --type gopush   --server https://<host> --topic <topic>
     \\                       --identity-file ~/.gopush/topics/<topic>.json [--ca-file <lab CA .pem>]
     \\                  [--events started,done,blocked,cancelled,attention,unfinished,
-    \\                           schedule,missed,handoff] [--enabled true|false]
+    \\                           schedule,missed,handoff,offline] [--enabled true|false]
     \\                  [--max-per-day <n>]   cap sends a day (ntfy.sh limits requests; 0 = no cap)
     \\  notify list | show <name> | rm <name> | test [<name>]
     \\                                   every notification follows a fixed template: title, then
@@ -143,7 +151,7 @@ const Args = struct {
         "--type",  "--url-env", "--chat", "--webhook-env", "--events", "--enabled",
         "--summary", "--next", "--files", "--stale", "--add", "--remind",
         "--at",    "--run", "--to", "--intro", "--why", "--how", "--outcome", "--text",
-        "--notify-on", "--max-per-day", "--forget", "--server", "--topic", "--identity-file", "--ca-file",
+        "--notify-on", "--max-per-day", "--forget", "--server", "--topic", "--identity-file", "--ca-file", "--stores",
     };
 
     fn parse(arena: Allocator, raw: []const []const u8) !Args {
@@ -340,6 +348,12 @@ fn run(
     app.all_projects = args.flag("--all-projects") or args.flag("-A");
     // the scan covers every repo ztask has been used in: no setup per repo or worktree
     scan.register(&app, ctx.project_dir);
+    // resident: it needs its own allocator per pass, not this process-long arena
+    if (eql(u8, command, "worker")) return worker.run(&app, gpa, w, .{
+        .stores = args.get(&.{"--stores"}),
+        .once = args.flag("--once"),
+        .dry_run = args.flag("--dry-run"),
+    });
     try dispatch(&app, arena, ctx, command, args, w);
     app.commit();
 }
@@ -612,5 +626,6 @@ test {
     _ = schedcmd;
     _ = handoffcmd;
     _ = scan;
+    _ = worker;
     _ = @import("templates.zig");
 }

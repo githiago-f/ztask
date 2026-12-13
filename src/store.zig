@@ -169,6 +169,8 @@ pub const Runtime = struct {
     last_tick: []const u8 = "",
     /// last time pending handoffs were pushed ("back at work")
     handoffs_sent: []const u8 = "",
+    /// last heartbeat pushed for `ztask worker` (config `heartbeat`)
+    last_heartbeat: []const u8 = "",
     jobs: std.json.ArrayHashMap(JobState) = .{},
 
     pub const JobState = struct {
@@ -211,6 +213,29 @@ pub const ScanState = struct {
         first_seen: []const u8 = "",
         /// you cancelled its task: stay quiet until the tree is clean again
         ignored: bool = false,
+    };
+};
+
+/// What `ztask worker` knows about the computers it watches (`run/worker.json`,
+/// git-ignored). Times are UTC seconds of the worker's own clock; 0 = never.
+pub const WorkerState = struct {
+    last_pass: i64 = 0,
+    /// start of the current uninterrupted run of passes
+    watching_since: i64 = 0,
+    /// store name -> its computer
+    stores: std.json.ArrayHashMap(Watched) = .{},
+
+    pub const Watched = struct {
+        /// heartbeat and main refs at the last pass; a change means the computer is up
+        refs: []const u8 = "",
+        /// when `refs` last changed
+        seen: i64 = 0,
+        offline: bool = false,
+        /// last stale reminder, and last one that had only urgent tasks or more
+        stale_sent: i64 = 0,
+        urgent_sent: i64 = 0,
+        /// job name -> latest due time already reported
+        jobs: std.json.ArrayHashMap(i64) = .{},
     };
 };
 
@@ -501,6 +526,15 @@ pub const Store = struct {
     pub fn saveScan(s: Store, st: ScanState) !void {
         try s.dir.createDirPath(s.io, "run");
         try s.writeJson("run/scan.json", st);
+    }
+
+    pub fn loadWorker(s: Store) !WorkerState {
+        return (s.readJson(WorkerState, "run/worker.json") catch return .{}) orelse .{};
+    }
+
+    pub fn saveWorker(s: Store, st: WorkerState) !void {
+        try s.dir.createDirPath(s.io, "run");
+        try s.writeJson("run/worker.json", st);
     }
 
     pub fn loadSnapshot(s: Store, file_path: []const u8) !Snapshot {

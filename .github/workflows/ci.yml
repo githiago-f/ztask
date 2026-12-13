@@ -36,6 +36,8 @@ jobs:
           "$BIN" schedule list | grep -q "next:"
           "$BIN" schedule run digest | grep -q "pending task"
           "$BIN" schedule tick
+          mkdir -p stores/pc/tasks && git init -q --bare stores/pc.git
+          "$BIN" worker --stores stores --once | grep -q "pc: not watched"
           "$BIN" manager add --to Sam --intro "queria propor X." --how "a; b" | grep -q "2. b"
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
                         '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \

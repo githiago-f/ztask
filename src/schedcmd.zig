@@ -18,6 +18,7 @@ const templates = @import("templates.zig");
 const sched = @import("schedule.zig");
 const handoffcmd = @import("handoffcmd.zig");
 const scan = @import("scan.zig");
+const worker = @import("worker.zig");
 const App = cmd.App;
 const Error = cmd.Error;
 const fail = cmd.fail;
@@ -75,7 +76,7 @@ fn checkPolicy(w: *Io.Writer, v: []const u8) Error!void {
 }
 
 /// Due times of `job` in (now, now + secs], capped at `cap`.
-fn dueCount(job: store.Job, z: sched.Zone, now: i64, secs: i64, cap: usize) usize {
+pub fn dueCount(job: store.Job, z: sched.Zone, now: i64, secs: i64, cap: usize) usize {
     const spec = sched.parseSpec(job.when) catch return 0;
     var n: usize = 0;
     var t = now;
@@ -451,6 +452,8 @@ pub fn tick(app: *App, w: *Io.Writer, opts: TickOptions) Error!void {
     const z = zone(app);
     var rt = try app.st.loadRuntime();
     const prev_tick = secsOf(rt.last_tick);
+    // before the jobs: a long one must not make this computer look offline any sooner
+    if (!opts.dry_run) try worker.beat(app, w, &rt, now);
     const jobs = try app.st.loadJobs();
     var missed: std.ArrayList(Missed) = .empty;
     var ran: usize = 0;

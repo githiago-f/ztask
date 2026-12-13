@@ -9,7 +9,7 @@
 //!                "identity_file": "~/.gopush/topics/ztask.json", "ca_file": "~/lab-ca.pem" }
 //!   }
 //!
-//! Optional on every entry: "events": ["started","done","blocked","cancelled","attention","unfinished","schedule","missed","handoff"]
+//! Optional on every entry: "events": ["started","done","blocked","cancelled","attention","unfinished","schedule","missed","handoff","offline"]
 //! (default: all but cancelled), "enabled": false, and "max_per_day": <n> (sends
 //! a day; ntfy.sh limits requests per day, counted in run/notify.json).
 //! Secrets (bot tokens, webhook URLs, ntfy access tokens) are never stored in
@@ -26,6 +26,7 @@
 //! command only with `--notify failure|always`).
 //! `missed`: scheduled runs came due while the machine was off.
 //! `handoff`: a handoff for a manager, pushed to you when you are back at work.
+//! `offline`: sent by `ztask worker`: work came due or went stale on a computer that is off.
 //!
 //! Every adapter only turns a `Message` into an HTTP `Request`; one shared
 //! sender delivers them concurrently with a timeout. A failing notifier never
@@ -55,8 +56,10 @@ pub const Event = enum {
     missed,
     /// a handoff for a manager, ready to forward (`ztask manager`)
     handoff,
+    /// work came due or went stale on a computer that is off (`ztask worker`)
+    offline,
 
-    pub const default_set = [_]Event{ .started, .done, .blocked, .attention, .unfinished, .schedule, .missed, .handoff };
+    pub const default_set = [_]Event{ .started, .done, .blocked, .attention, .unfinished, .schedule, .missed, .handoff, .offline };
 
     /// The event a status change raises, or null when it is minor.
     pub fn fromStatus(new: Status) ?Event {
@@ -80,6 +83,7 @@ pub const Event = enum {
             .schedule => "ran",
             .missed => "missed",
             .handoff => "handoff",
+            .offline => "offline",
         };
     }
 
@@ -94,6 +98,7 @@ pub const Event = enum {
             .schedule => "\u{23F0}",
             .missed => "\u{26A0}\u{FE0F}",
             .handoff => "\u{1F4E8}",
+            .offline => "\u{1F50C}",
         };
     }
 
@@ -109,6 +114,7 @@ pub const Event = enum {
             .schedule => "alarm_clock",
             .missed => "warning",
             .handoff => "incoming_envelope",
+            .offline => "electric_plug",
         };
     }
 

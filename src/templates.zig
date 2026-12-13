@@ -257,6 +257,51 @@ pub fn stale(arena: Allocator, daily: bool, list: []const StaleItem, more: usize
     };
 }
 
+// ------------------------------------------------------------------ another computer is off
+
+pub const OfflineJob = struct {
+    job: []const u8,
+    /// latest due time (UTC seconds), and the same in that computer's local time
+    due: i64,
+    when: []const u8,
+    count: usize = 1,
+    catch_up: bool = true,
+};
+
+pub const Offline = struct {
+    computer: []const u8,
+    last_seen: []const u8,
+    jobs: []const OfflineJob = &.{},
+    stale: []const StaleItem = &.{},
+    more_stale: usize = 0,
+};
+
+/// From `ztask worker`: what waits on a computer that is off.
+pub fn offline(arena: Allocator, o: Offline) !Message {
+    var items: std.ArrayList([]const u8) = .empty;
+    for (o.jobs) |j| try items.append(arena, try std.fmt.allocPrint(arena, "{s}: due {s}{s} \u{2192} {s}", .{
+        j.job,                                                                                  j.when,
+        if (j.count > 1) try std.fmt.allocPrint(arena, " ({d} times)", .{j.count}) else "", if (j.catch_up) "runs when it is back" else "skipped (catch-up off)",
+    }));
+    for (o.stale) |x| try items.append(arena, try std.fmt.allocPrint(arena, "{s}{s}, untouched for {s} ({s})", .{
+        if (x.urgent) "URGENT " else "", try short(arena, x.what), x.idle, x.task,
+    }));
+    if (o.more_stale > 0) try items.append(arena, try std.fmt.allocPrint(arena, "... and {d} more", .{o.more_stale}));
+    var f: std.ArrayList(Field) = .empty;
+    try f.append(arena, .{ .icon = icon.gap, .label = "last seen", .value = o.last_seen });
+    const n = o.stale.len + o.more_stale;
+    return .{
+        .event = .offline,
+        .title = try std.fmt.allocPrint(arena, "{s} offline{s}{s}", .{
+            o.computer,
+            if (o.jobs.len > 0) try std.fmt.allocPrint(arena, " \u{00B7} {d} job{s} due", .{ o.jobs.len, if (o.jobs.len == 1) "" else "s" }) else "",
+            if (n > 0) try std.fmt.allocPrint(arena, " \u{00B7} {d} stale", .{n}) else "",
+        }),
+        .items = items.items,
+        .fields = f.items,
+    };
+}
+
 // ------------------------------------------------------------------ written by people / agents
 
 /// A manager handoff: the message itself is the agent's text; ztask adds only

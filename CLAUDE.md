@@ -46,6 +46,8 @@ Errors: `cmd.fail(w, …)` writes `error: …` to `w` and returns `error.Reporte
 
 **Notifications** (`src/notify.zig`): status changes map to `Event`s (`Event.fromStatus`); `attention` comes from `notify: true` and `unfinished` from remind or session end. Each service (ntfy/telegram/slack) is an `Adapter` variant that only builds an HTTP `Request` from a `Message`; adding a service = a new variant + its `request`. `dispatch` sends to all notifiers concurrently with an 8 s timeout and never fails the command. Secrets are never stored: the config holds env-var names (`*_env`), which are resolved at send time.
 
+**Worker** (`src/worker.zig`): `ztask worker --stores <dir>` runs on an always-on box that other computers push their stores to (`<name>.git` + checkout `<name>/`). While a computer is offline it sends `offline` notifications about due jobs and stale tasks; it never runs jobs or writes to the watched stores. Online = `refs/ztask/alive` (pushed by `worker.beat` in every tick when config `heartbeat` names a git remote) or `main` changed, timed by the worker's clock. State: `run/worker.json` in the worker's own store. It is resident, so each pass gets its own arena.
+
 **Monday is read-only.** `scraper/monday-scrape.ts` (Playwright, run with Node ≥ 22.18 type stripping) is embedded in the binary through anonymous imports in `build.zig` (`src/assets.zig`) and written to `<store>/scripts/`. `scrape` writes a request file, runs the scraper, and `ingest` applies the snapshot to each task's `monday` section. The selectors and board fields come from `scraper/selectors/monday.json`, with a profile's layout merged over it. Never add code that writes to Monday.
 
 ## Agent-facing docs

@@ -28,9 +28,9 @@ const Task = store.Task;
 /// recorded as the author of what the scan does
 pub const author = "ztask-scan";
 pub const tag = "uncommitted";
-const source_prefix = "git:";
+pub const source_prefix = "git:";
 const default_every_min = 15;
-const default_stale_min = 120;
+pub const default_stale_min = 120;
 const max_files = 50;
 
 fn nowSecs(app: *App) u64 {
@@ -43,7 +43,7 @@ fn exists(app: *App, path: []const u8) bool {
 }
 
 /// Minutes from a config key holding a number (minutes) or a duration ("2h").
-fn configMinutes(app: *App, key: []const u8, default: u64) u64 {
+pub fn configMinutes(app: *App, key: []const u8, default: u64) u64 {
     if (app.config_root != .object) return default;
     const v = app.config_root.object.get(key) orelse return default;
     return switch (v) {
@@ -182,7 +182,7 @@ fn isClosed(s: store.Status) bool {
 }
 
 /// "45m", "3h", "2d"
-fn ago(arena: Allocator, secs: u64) ![]const u8 {
+pub fn ago(arena: Allocator, secs: u64) ![]const u8 {
     if (secs < 3600) return std.fmt.allocPrint(arena, "{d}m", .{secs / 60});
     if (secs < 2 * 86400) return std.fmt.allocPrint(arena, "{d}h", .{secs / 3600});
     return std.fmt.allocPrint(arena, "{d}d", .{secs / 86400});
@@ -230,11 +230,11 @@ const Stale = struct {
     urgent: bool,
 };
 
-const default_remind_every_min = 24 * 60;
-const default_urgent_every_min = 60;
+pub const default_remind_every_min = 24 * 60;
+pub const default_urgent_every_min = 60;
 
 /// Last thing that happened to a task, leaving out the scan and reminders.
-fn lastActivity(t: Task, events: []const store.Event) u64 {
+pub fn lastActivity(t: Task, events: []const store.Event) u64 {
     var last = store.parseIso(t.updated) orelse 0;
     for (events) |e| {
         if (!std.mem.eql(u8, e.task, t.id) or std.mem.eql(u8, e.by, author) or std.mem.eql(u8, e.kind, "remind")) continue;

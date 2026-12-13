@@ -671,7 +671,7 @@ pub fn notifierSet(app: *App, w: *Io.Writer, name: []const u8, o: NotifierOption
         var arr = std.json.Array.init(app.arena);
         for (evs) |ev| {
             if (std.meta.stringToEnum(notify.Event, ev) == null)
-                return fail(w, "unknown event \"{s}\" (started|done|blocked|cancelled|attention|unfinished|schedule|missed|handoff)", .{ev});
+                return fail(w, "unknown event \"{s}\" (started|done|blocked|cancelled|attention|unfinished|schedule|missed|handoff|offline)", .{ev});
             try arr.append(.{ .string = ev });
         }
         try e.object.put(app.arena, "events", .{ .array = arr });

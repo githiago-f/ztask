@@ -179,9 +179,9 @@ ztask notify set phone --max-per-day 200   # ntfy.sh limits requests a day; 0 = 
 ztask notify rm team
 ```
 
-`--events` picks from `started,done,blocked,cancelled,attention,unfinished,schedule,missed,handoff`
+`--events` picks from `started,done,blocked,cancelled,attention,unfinished,schedule,missed,handoff,offline`
 (default: all but `cancelled`). A notifier created with an explicit `--events` list does not get
-events added later (`unfinished`, `schedule`, `missed`, `handoff`) until you add them. Step-by-step Slack setup: [integrations/slack/README.md](integrations/slack/README.md).
+events added later (`unfinished`, `schedule`, `missed`, `handoff`, `offline`) until you add them. Step-by-step Slack setup: [integrations/slack/README.md](integrations/slack/README.md).
 Notifiers are sent to in parallel and time out after 8 s. A failure prints a
 warning and never fails the task update. With `--max-per-day`, sends past the cap are skipped
 (with a warning) until the next UTC day; the counts are per machine, in `run/notify.json`.
@@ -325,6 +325,54 @@ On WSL, systemd must be on (`[boot] systemd=true` in `/etc/wsl.conf`). Without s
 prints the crontab lines to use instead. Jobs live in `schedules/` in the store. Tick state is
 per machine (`run/`, git-ignored).
 
+## Worker: a box that watches while a computer is off
+
+The schedule timer reminds you only while its computer is on. `ztask worker` covers the rest
+from an always-on machine (a home server) that your computers push their stores to. While a
+computer is online the worker says nothing, because that computer's own timer does. Once it has
+been silent for 15 minutes, the worker sends you:
+
+- **jobs that came due** there, and whether they run when it is back or are skipped. Jobs with
+  `--notify-on never` are left out, and so are silent commands that run more than 4 times a day;
+- **stale work**, by the same rules as `ztask scan`: one reminder a day, starting `remind_every`
+  after the computer was last seen, and `urgent` tasks every `urgent_every`.
+
+```
+🔌 work offline · 1 job due · 1 stale
+• digest: due Mon 2026-12-14 09:00 → runs when it is back
+• app [in_progress] Fix login, untouched for 2d (T-12)
+
+💤 last seen: Sun 2026-12-13 18:02 (26h ago)
+```
+
+It only notifies. It never runs a job and never writes to a store it watches.
+
+**On the box**, keep one folder with, per computer, a bare repo `<name>.git` and a checkout of
+its `main` in `<name>/` (a `post-receive` hook can do the checkout). The worker has its own store
+for its notifiers and state:
+
+```sh
+export ZTASK_HOME=~/ztask-worker
+ztask notify add phone --type gopush --server https://192.168.1.10 --topic ztask \
+  --identity-file ~/.gopush/topics/ztask.json --ca-file ~/lab-push-ca.pem
+ztask config set timezone America/Sao_Paulo   # for stores that do not set their own
+ztask worker --stores ~/stores --dry-run      # what it sees now; sends nothing
+ztask worker --stores ~/stores                # stays running (a service or container), or:
+# * * * * * ZTASK_HOME=$HOME/ztask-worker ztask worker --stores $HOME/stores --once
+```
+
+**On each computer**, with the schedule timer installed and a git remote in `~/.ztask` that
+points to its repo on the box:
+
+```sh
+ztask config set heartbeat lab    # the remote's name; `off` stops it
+```
+
+Every 5 minutes the timer then pushes a timestamp to `refs/ztask/alive` there. It makes no
+commits and needs no more access than the push it already has. A store that never sent a
+heartbeat is not watched. `ztask config set offline_after 30m` on the box changes the 15 minutes.
+A job that runs longer than that holds up the timer, so its computer looks offline until it ends.
+
 ## Handoffs for managers
 
 A manager handoff is the message you forward to your manager about a task: a proposal, or
@@ -379,6 +427,7 @@ with the `--how` steps numbered (separate them with `;` or newlines), then `Resu
 | `list_schedules` | `schedule list`, `schedule show <name>` | jobs, how often they run, notify, next/last run, timer status |
 | `remove_schedule` | `schedule rm <name>`               | delete a job |
 | -               | `schedule enable\|disable <name>`, `schedule tick [--dry-run]`, `schedule install [--uninstall]` | run by hand, the timer's tick, set up the timer |
+| -               | `worker --stores <folder> [--once] [--dry-run]` | on an always-on box: notify about due jobs and stale work of computers that are offline |
 | `manager_handoff` | `manager add [-t <task>] --to <name> --intro .. --why .. --how "a; b" --outcome .. [--text ..]` | save a handoff for your manager |
 | `list_handoffs` | `manager list [--all]`, `manager show <id>` | pending handoffs, one's text |
 | `update_handoff` | `manager set <id> [--to --intro --why --how --outcome --text -t --pending]` | change a handoff |
