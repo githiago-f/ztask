@@ -19,6 +19,7 @@ const sched = @import("schedule.zig");
 const handoffcmd = @import("handoffcmd.zig");
 const scan = @import("scan.zig");
 const worker = @import("worker.zig");
+const inbox = @import("inbox.zig");
 const App = cmd.App;
 const Error = cmd.Error;
 const fail = cmd.fail;
@@ -453,7 +454,10 @@ pub fn tick(app: *App, w: *Io.Writer, opts: TickOptions) Error!void {
     var rt = try app.st.loadRuntime();
     const prev_tick = secsOf(rt.last_tick);
     // before the jobs: a long one must not make this computer look offline any sooner
-    if (!opts.dry_run) try worker.beat(app, w, &rt, now);
+    if (!opts.dry_run) {
+        try worker.beat(app, w, &rt, now);
+        inbox.poll(app, w, &rt, now) catch |err| try w.print("inbox: {t}\n", .{err});
+    }
     const jobs = try app.st.loadJobs();
     var missed: std.ArrayList(Missed) = .empty;
     var ran: usize = 0;

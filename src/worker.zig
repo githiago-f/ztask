@@ -68,7 +68,7 @@ fn sendBeat(app: *App, remote: []const u8, ts: []const u8) bool {
 }
 
 /// Run git in the store; stdout, or null when it failed. ssh must never prompt or hang.
-fn git(app: *App, argv: []const []const u8) ?[]const u8 {
+pub fn git(app: *App, argv: []const []const u8) ?[]const u8 {
     var env: std.process.Environ.Map = if (app.env) |e| (e.clone(app.arena) catch return null) else .init(app.arena);
     if (env.get("GIT_SSH_COMMAND") == null)
         env.put("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5") catch return null;

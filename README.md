@@ -151,6 +151,12 @@ T-14 BLOCKED · notes-mcp              guard: FAILED
                                        💬 output: rollback needed
 ```
 
+**One notification per subject.** With gopush, everything about a task is one notification: a
+change takes the place of the one before, silently, and the earlier ones stay folded under it in
+the app. Only what needs you makes a sound again: blocked, needs you, a failed job, a reminder,
+a digest. A scheduled job, a handoff and an offline computer have one each too. The other services
+cannot update a message this way and get a new one each time.
+
 Each service is an adapter (`src/notify.zig`) that turns the same message into its own
 HTTP request. Secrets stay in environment variables. The config stores only their names,
 and they are read wherever ztask runs, so for the MCP server set them in the MCP client's
@@ -372,6 +378,22 @@ Every 5 minutes the timer then pushes the store's commits to `main` there (fast-
 and a timestamp to `refs/ztask/alive`. It needs no more access than the push it already has. A store that never sent a
 heartbeat is not watched. `ztask config set offline_after 30m` on the box changes the 15 minutes.
 A job that runs longer than that holds up the timer, so its computer looks offline until it ends.
+
+### Changing tasks from the box
+
+A task board on the box (such as [labctl](https://github.com/githiago-f/labctl)'s tasks tab) can
+change this computer's tasks without writing to its store: it leaves orders in
+`refs/ztask/inbox` of the same repo, and the schedule timer applies them within a minute.
+
+```sh
+ztask config set inbox lab    # the remote's name; `off` stops it (the default)
+```
+
+An order can create a task or change its title, description, status, priority, or add a note, a
+decision or a plan. It cannot run anything, touch schedules or change the configuration. Each is
+applied once, logged as `lab`, and answered in the log (`inbox` events: ok, or refused and why).
+When the box cannot be reached the timer tries again every 5 minutes. Turn it on only if you
+trust whoever can write to that repo.
 
 ## Handoffs for managers
 

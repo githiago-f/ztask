@@ -48,6 +48,10 @@ Errors: `cmd.fail(w, …)` writes `error: …` to `w` and returns `error.Reporte
 
 **Worker** (`src/worker.zig`): `ztask worker --stores <dir>` runs on an always-on box that other computers push their stores to (`<name>.git` + checkout `<name>/`). While a computer is offline it sends `offline` notifications about due jobs and stale tasks; it never runs jobs or writes to the watched stores. Online = `refs/ztask/alive` (pushed with `main` by `worker.beat` every 5 minutes from the tick when config `heartbeat` names a git remote) or `main` changed, timed by the worker's clock. State: `run/worker.json` in the worker's own store. It is resident, so each pass gets its own arena.
 
+**Inbox** (`src/inbox.zig`): with config `inbox` naming a git remote, the tick applies orders a task board left in `refs/ztask/inbox` (a JSON blob) through `cmd.update` / `cmd.create`, as `templates.by_board` ("lab"), then pushes. The computer stays its store's only writer, so histories never conflict. The `inbox` log events are both the applied-once record and the board's answer: keep their format in step with labctl's `tasks_orders.go`.
+
+**Threads**: `Message.thread` names what a notification is about and `alert` whether an update makes a sound; templates set both, only the gopush adapter uses them (inside the ciphertext, suffixed with the device id because computers share a topic and each has its own T-1).
+
 **Monday is read-only.** `scraper/monday-scrape.ts` (Playwright, run with Node ≥ 22.18 type stripping) is embedded in the binary through anonymous imports in `build.zig` (`src/assets.zig`) and written to `<store>/scripts/`. `scrape` writes a request file, runs the scraper, and `ingest` applies the snapshot to each task's `monday` section. The selectors and board fields come from `scraper/selectors/monday.json`, with a profile's layout merged over it. Never add code that writes to Monday.
 
 ## Agent-facing docs

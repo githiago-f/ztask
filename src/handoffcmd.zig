@@ -213,7 +213,7 @@ pub fn send(app: *App, w: *Io.Writer, id: []const u8, reason: []const u8) Error!
     } else for (try app.st.loadHandoffs()) |h| if (h.delivered.len == 0) try todo.append(app.arena, h);
     var sent: usize = 0;
     for (todo.items) |h| {
-        const outcomes = try cmd.send(app, w, try templates.handoff(app.arena, try headline(app.arena, h), try render(app.arena, h, labels), h.task, h.project, .{}));
+        const outcomes = try cmd.send(app, w, try templates.handoff(app.arena, h.id, try headline(app.arena, h), try render(app.arena, h, labels), h.task, h.project, .{}));
         var ok = false;
         for (outcomes) |o| if (o.err == null) {
             ok = true;

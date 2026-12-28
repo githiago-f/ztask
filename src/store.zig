@@ -171,6 +171,9 @@ pub const Runtime = struct {
     handoffs_sent: []const u8 = "",
     /// last heartbeat pushed for `ztask worker` (config `heartbeat`)
     last_heartbeat: []const u8 = "",
+    /// last inbox handled (`inbox.zig`), and when its remote last could not be reached
+    inbox_seen: []const u8 = "",
+    inbox_failed: i64 = 0,
     jobs: std.json.ArrayHashMap(JobState) = .{},
 
     pub const JobState = struct {

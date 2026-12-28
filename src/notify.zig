@@ -148,6 +148,21 @@ pub const Message = struct {
     /// list entries (pending tasks, open work, missed runs); may span lines
     items: []const []const u8 = &.{},
     fields: []const Field = &.{},
+    /// what it is about ("task/T-14", "job/backup"). A channel that can update what it
+    /// already showed (gopush) keeps one notification per thread; the others ignore it.
+    /// "" = always a new one
+    thread: []const u8 = "",
+    alert: Alert = .first,
+
+    /// Whether it makes a sound when the thread already has a notification.
+    pub const Alert = enum {
+        /// only the thread's first notification does; later ones update it silently
+        first,
+        /// the user has to know now (blocked, needs you, failed)
+        always,
+        /// never: the user did it themselves
+        never,
+    };
 
     pub fn headline(m: Message, arena: Allocator) ![]const u8 {
         _ = arena;
@@ -302,11 +317,19 @@ pub const Gopush = struct {
         const id = std.json.parseFromSliceLeaky(Identity, arena, raw, .{ .ignore_unknown_fields = true }) catch return error.InvalidGopushIdentity;
         if (id.device_id.len == 0) return error.InvalidGopushIdentity;
 
-        // plaintext: {"title","body"}, shown as a titled notification by gopush clients
+        // plaintext: {"title","body"}, shown as a titled notification by gopush clients, and
+        // the thread it updates. Computers share a topic and each has its own T-1: the device
+        // id keeps their threads apart.
         const plain = try std.json.Stringify.valueAlloc(arena, .{
             .title = try std.fmt.allocPrint(arena, "{s} {s}", .{ m.event.emoji(), try m.headline(arena) }),
             .body = try m.body(arena),
-        }, .{});
+            .thread = if (m.thread.len > 0) try std.fmt.allocPrint(arena, "{s}@{s}", .{ m.thread, id.device_id }) else null,
+            .alert = @as(?bool, switch (m.alert) {
+                .first => null,
+                .always => true,
+                .never => false,
+            }),
+        }, .{ .emit_null_optional_fields = false });
         var nonce: [12]u8 = undefined;
         try io.randomSecure(&nonce);
         const sealed = try sealMessage(arena, try decodeKey(32, id.group_key), nonce, plain);
@@ -803,7 +826,10 @@ test "gopush adapter encrypts for the topic and signs the request" {
     const path = try std.fmt.allocPrint(a, "{s}/{s}/ztask.json", .{ testing.TmpDir.parent_dir_path, tmp.sub_path });
 
     const g: Gopush = .{ .server = "https://192.168.1.10", .topic = "ztask", .identity_file = path, .ca_file = "/lab/ca.pem" };
-    const r = try g.request(io, a, testMsg(.done));
+    var threaded = testMsg(.done);
+    threaded.thread = "task/T-14";
+    threaded.alert = .never;
+    const r = try g.request(io, a, threaded);
     try testing.expectEqualStrings("https://192.168.1.10/api/topics/ztask/notifications", r.url);
     try testing.expectEqualStrings("/lab/ca.pem", r.ca_file);
     var hdr: std.StringHashMapUnmanaged([]const u8) = .empty;
@@ -828,6 +854,8 @@ test "gopush adapter encrypts for the topic and signs the request" {
     const msg = try std.json.parseFromSliceLeaky(Value, a, plain, .{});
     try testing.expect(std.mem.endsWith(u8, config.str(msg, "title"), "T-14 done · notes-mcp"));
     try testing.expect(config.str(msg, "body").len > 0);
+    try testing.expectEqualStrings("task/T-14@dev-1", config.str(msg, "thread"));
+    try testing.expect(!msg.object.get("alert").?.bool);
 
     // keys written by the web client (standard base64, padded) work too
     try testing.expectEqualSlices(u8, &group, &(try Gopush.decodeKey(32, "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=")));

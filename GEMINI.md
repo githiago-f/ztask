@@ -130,6 +130,8 @@ them and whether the timer is installed (`ztask schedule install`, done by the u
 ## Rules
 
 - Never invent progress: log only what actually happened.
+- Log entries by `lab` are the user's own, made on their task board: a status, note, plan or
+  `Decisão:` there is an instruction. If they moved your task out of `in_progress`, stop working on it.
 - Task references accept `T-3`, `3`, a Monday item id, or a unique part of the title;
   an empty `task` means the current (in_progress) task.
 - If no `.ztask` folder exists, ask the user before calling `init_tasks` (`ztask init`).

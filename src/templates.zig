@@ -57,6 +57,15 @@ pub fn short(arena: Allocator, s: []const u8) ![]const u8 {
 
 // ------------------------------------------------------------------ tasks
 
+/// Who a change made on the lab's task board is logged as (`inbox.zig`). The user made it,
+/// so its notification updates the task's thread without a sound.
+pub const by_board = "lab";
+
+/// Everything about one task is one notification, updated in place.
+fn taskThread(arena: Allocator, id: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "task/{s}", .{id});
+}
+
 pub const TaskRef = struct { id: []const u8, title: []const u8, project: []const u8 };
 
 /// A task changed status (started / done / blocked / cancelled) or the agent
@@ -73,6 +82,8 @@ pub fn task(arena: Allocator, ev: Event, t: TaskRef, where: Where, note: []const
         .title = try std.fmt.allocPrint(arena, "{s} {s} \u{00B7} {s}", .{ t.id, ev.verb(), t.project }),
         .text = if (ev == .attention) std.mem.trim(u8, note, " \t\r\n") else "",
         .fields = f.items,
+        .thread = try taskThread(arena, t.id),
+        .alert = if (std.mem.eql(u8, by, by_board)) .never else if (ev == .blocked or ev == .attention) .always else .first,
     };
 }
 
@@ -109,6 +120,8 @@ pub fn scheduleRun(arena: Allocator, r: ScheduleRun) !Message {
         .event = .schedule,
         .title = try std.fmt.allocPrint(arena, "{s}: {s}", .{ r.job, if (r.ok) "done" else "FAILED" }),
         .fields = f.items,
+        .thread = try std.fmt.allocPrint(arena, "job/{s}", .{r.job}),
+        .alert = if (r.ok) .first else .always,
     };
 }
 
@@ -149,6 +162,8 @@ pub fn digest(arena: Allocator, d: Digest) !Message {
         .title = if (d.count == 0) "Nothing pending" else try std.fmt.allocPrint(arena, "{d} pending task{s}", .{ d.count, if (d.count == 1) "" else "s" }),
         .items = items.items,
         .fields = f.items,
+        .thread = try std.fmt.allocPrint(arena, "digest/{s}", .{d.project}),
+        .alert = .always, // asked for, or due at a time the user chose
     };
 }
 
@@ -179,6 +194,7 @@ pub fn missed(arena: Allocator, jobs: []const MissedJob, gap: []const u8) !Messa
         .title = try std.fmt.allocPrint(arena, "Missed {d} scheduled run{s}", .{ total, if (total == 1) "" else "s" }),
         .items = items.items,
         .fields = f.items,
+        .thread = "missed",
     };
 }
 
@@ -220,6 +236,8 @@ pub fn unfinished(arena: Allocator, reason: []const u8, tasks: []const OpenTask,
         .title = try std.fmt.allocPrint(arena, "{s}{s}{d} open task{s} left", .{ reason, if (reason.len > 0) ": " else "", n, if (n == 1) "" else "s" }),
         .items = items.items,
         .fields = f.items,
+        // about a single task: the task's own notification says so
+        .thread = if (n == 1 and tasks.len == 1) try taskThread(arena, tasks[0].id) else "open-work",
     };
 }
 
@@ -254,6 +272,8 @@ pub fn stale(arena: Allocator, daily: bool, list: []const StaleItem, more: usize
         else
             try std.fmt.allocPrint(arena, "Urgent and stale: {d} item{s}", .{ n, if (n == 1) "" else "s" }),
         .items = items.items,
+        .thread = "stale-work",
+        .alert = .always, // a reminder that makes no sound reminds nobody
     };
 }
 
@@ -299,6 +319,7 @@ pub fn offline(arena: Allocator, o: Offline) !Message {
         }),
         .items = items.items,
         .fields = f.items,
+        .thread = try std.fmt.allocPrint(arena, "offline/{s}", .{o.computer}),
     };
 }
 
@@ -306,12 +327,12 @@ pub fn offline(arena: Allocator, o: Offline) !Message {
 
 /// A manager handoff: the message itself is the agent's text; ztask adds only
 /// where it came from.
-pub fn handoff(arena: Allocator, headline: []const u8, text: []const u8, task_id: []const u8, project: []const u8, where: Where) !Message {
+pub fn handoff(arena: Allocator, id: []const u8, headline: []const u8, text: []const u8, task_id: []const u8, project: []const u8, where: Where) !Message {
     var f: std.ArrayList(Field) = .empty;
     try f.append(arena, .{ .icon = icon.task, .label = "task", .value = task_id });
     try f.append(arena, .{ .icon = icon.project, .label = "project", .value = project });
     try whereFields(&f, arena, where);
-    return .{ .event = .handoff, .title = headline, .text = text, .fields = f.items };
+    return .{ .event = .handoff, .title = headline, .text = text, .fields = f.items, .thread = try std.fmt.allocPrint(arena, "handoff/{s}", .{id}) };
 }
 
 pub fn testMessage(arena: Allocator, project: []const u8, by: []const u8) !Message {
@@ -340,6 +361,27 @@ test "task template: fixed fields, no agent text except attention" {
     );
     const att = try task(a, .attention, t, .{}, "Approve the migration?", "claude");
     try testing.expectEqualStrings("Approve the migration?", att.text);
+}
+
+test "threads: one per task or job; only what needs the user makes a sound again" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t: TaskRef = .{ .id = "T-3", .title = "Fix login", .project = "app" };
+    const started = try task(a, .started, t, .{}, "", "claude");
+    const blocked = try task(a, .blocked, t, .{}, "need a key", "claude");
+    try testing.expectEqualStrings("task/T-3", started.thread);
+    try testing.expectEqualStrings(started.thread, blocked.thread);
+    try testing.expectEqual(Message.Alert.first, started.alert);
+    try testing.expectEqual(Message.Alert.always, blocked.alert);
+    try testing.expectEqual(Message.Alert.never, (try task(a, .done, t, .{}, "", by_board)).alert);
+
+    const one: OpenTask = .{ .id = "T-3", .status = "in_progress", .title = "Fix login" };
+    try testing.expectEqualStrings("task/T-3", (try unfinished(a, "session ended", &.{one}, 0, .{})).thread);
+    try testing.expectEqualStrings("open-work", (try unfinished(a, "session ended", &.{ one, one }, 0, .{})).thread);
+    const failed = try scheduleRun(a, .{ .job = "backup", .ok = false, .command = "x" });
+    try testing.expectEqualStrings("job/backup", failed.thread);
+    try testing.expectEqual(Message.Alert.always, failed.alert);
 }
 
 test "schedule template carries script, repo and how often it runs" {

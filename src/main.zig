@@ -86,6 +86,7 @@ const usage =
     \\                                   stale work; never runs anything. <folder> holds <name>.git
     \\                                   and its checkout <name>/. `config set offline_after 15m`
     \\  config set heartbeat <git remote>   on each computer: its timer tells the box it is online
+    \\  config set inbox <git remote>       on each computer: apply what you change on the lab's board
     \\
     \\Handoffs for managers   (pushed to you when you are back at work, ready to forward)
     \\  manager add [-t <task>] --to <name> --intro <opening> [--why ..] [--how "step; step"]
@@ -622,6 +623,7 @@ test {
     _ = mcp;
     _ = @import("config.zig");
     _ = @import("notify.zig");
+    _ = @import("inbox.zig");
     _ = @import("schedule.zig");
     _ = schedcmd;
     _ = handoffcmd;
